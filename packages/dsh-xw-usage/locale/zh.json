@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "用量记账",
+    "description": "按 agent 分账 token 与上下文缓存命中率（requests / 未命中输入 / 命中输入 / 命中率），用 usage_report 工具读取。"
+  }
+}

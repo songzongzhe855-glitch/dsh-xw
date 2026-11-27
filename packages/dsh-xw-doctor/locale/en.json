@@ -1,0 +1,11 @@
+{
+  "meta": {
+    "title": "Plugin doctor",
+    "description": "Checks every installed plugin against the running DSH at boot: declared engines.dsh and peerDependencies are compared with what is actually installed, and plugins that are incompatible, out of date, or missing a declared dependency are listed by the plugin_health tool and counted in a red dot on the sidebar's Plugins entry."
+  },
+  "pluginDoctor": {
+    "panel": "Plugins",
+    "badge": "{count} plugin(s) need attention",
+    "clean": "Plugin doctor: all clear"
+  }
+}

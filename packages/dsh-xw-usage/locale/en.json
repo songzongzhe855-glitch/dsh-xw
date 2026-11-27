@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Usage ledger",
+    "description": "Per-agent token and context-cache accounting — requests, uncached input, cached input and hit rate — read through the usage_report tool."
+  }
+}

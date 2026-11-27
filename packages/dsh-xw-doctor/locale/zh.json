@@ -1,0 +1,11 @@
+{
+  "meta": {
+    "title": "插件体检",
+    "description": "每次 DSH 启动自检：把每个已装插件声明的 engines.dsh / peerDependencies 与实际安装比对，列出不兼容、需要更新、依赖丢失的插件；左侧栏「插件」入口上的红点显示问题数量。"
+  },
+  "pluginDoctor": {
+    "panel": "插件",
+    "badge": "{count} 个插件需要处理",
+    "clean": "插件体检：全部正常"
+  }
+}

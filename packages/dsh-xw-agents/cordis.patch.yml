@@ -1,0 +1,18 @@
+# 曦薇 · 智能体团队 —— the family bundle.
+#
+# One Plugins card; every capability is a row with its own official switch.
+# Install this bundle to get the whole team. Each row package is published to
+# npm so the loader can resolve it, but only this bundle declares the rows.
+- insert:
+    - id: xw-agents
+      name: dsh-xw-agents
+    - id: xw-fleet
+      name: dsh-xw-fleet
+    - id: xw-team
+      name: dsh-xw-team
+    - id: xw-plugins
+      name: dsh-xw-plugins
+    - id: xw-doctor
+      name: dsh-xw-doctor
+    - id: xw-usage
+      name: dsh-xw-usage

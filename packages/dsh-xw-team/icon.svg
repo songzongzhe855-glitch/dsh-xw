@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Agent team UI">
+  <g fill="none" stroke="#247bbf" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M32 22v7" />
+    <path d="M16 38v-9h32v9" />
+    <path d="M16 38v6" />
+    <path d="M32 38v6" />
+    <path d="M48 38v6" />
+  </g>
+  <circle cx="32" cy="14" r="8" fill="#247bbf" />
+  <circle cx="16" cy="51" r="6" fill="#247bbf" opacity="0.55" />
+  <circle cx="32" cy="51" r="6" fill="#247bbf" opacity="0.55" />
+  <circle cx="48" cy="51" r="6" fill="#247bbf" opacity="0.55" />
+  <path d="M29 12.5l2.2 2.4 4-4.2" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

@@ -1,0 +1,53 @@
+{
+  "name": "dsh-xw-doctor",
+  "version": "0.1.0",
+  "description": "Boot-time compatibility check for installed plugins: declared engines and peer requirements against what is installed, reported by the plugin_health tool and a red dot on the Plugins entry.",
+  "license": "MIT",
+  "author": "xiwei",
+  "type": "module",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "README.md",
+    "client.js",
+    "icon.svg",
+    "index.js",
+    "locale/en.json",
+    "locale/zh.json",
+    "package.json"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "xiwei",
+    "health",
+    "compatibility"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/songzongzhe855-glitch/dsh-xw.git",
+    "directory": "packages/dsh-xw-doctor"
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.5",
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Per-session plugin page",
+    "description": "The conversation 插件 tab in the official Plugins-page style: it lists only the plugins that change what the agent can do, and each switch hides that plugin's tools from the current Session's agent only. The choice is saved per sessionId in .state.json beside the plugin; other Sessions are untouched."
+  }
+}

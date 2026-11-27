@@ -1,0 +1,53 @@
+{
+  "name": "dsh-xw-team",
+  "version": "0.1.0",
+  "description": "Agent team chrome for a session: the leader pill in the title bar, a leader mark on the sidebar session row, and the team entry in the subagent footer.",
+  "license": "MIT",
+  "author": "xiwei",
+  "type": "module",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "README.md",
+    "client.js",
+    "icon.svg",
+    "index.js",
+    "locale/en.json",
+    "locale/zh.json",
+    "package.json"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "xiwei",
+    "agent-team",
+    "badge"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/songzongzhe855-glitch/dsh-xw.git",
+    "directory": "packages/dsh-xw-team"
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.5",
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}

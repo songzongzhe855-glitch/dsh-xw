@@ -1,0 +1,53 @@
+{
+  "name": "dsh-xw-fleet",
+  "version": "0.1.0",
+  "description": "Floating team panel for a Xiwei room: lead -> first-level agents -> their subagents, one click to open any member session, with each row showing its agent mode.",
+  "license": "MIT",
+  "author": "xiwei",
+  "type": "module",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "README.md",
+    "client.js",
+    "icon.svg",
+    "index.js",
+    "lib/cockpit.js",
+    "lib/graph.js",
+    "locale/en.json",
+    "locale/zh.json",
+    "package.json"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "xiwei",
+    "agent-team",
+    "ui",
+    "panel"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/songzongzhe855-glitch/dsh-xw.git",
+    "directory": "packages/dsh-xw-fleet"
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.5",
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  }
+}

@@ -1,0 +1,2444 @@
+/**
+ * dsh-xw-agents — rooms of peer agent SESSIONS for DeepSeek Harness.
+ *
+ * What this does NOT do: give a subagent a different model. DSH already offers
+ * that (Settings -> Plugins -> Subagent -> "Allow agents to choose models for
+ * Subagents"), so this plugin does not duplicate it.
+ *
+ * What the kernel has no concept of is a project made of PEERS: several
+ * independent sessions, each owning its own folder and its own model, all visible
+ * in the sidebar and enterable by the user at any time, with no hierarchy between
+ * them. A coordinator is not a layer above them — it is one more member.
+ *
+ * Why members are SESSIONS and not subagents, the single most important fact in
+ * this file: the in-process subagent transports copy the parent session's `cwd`
+ * verbatim (`childSessionMeta()`), so a SUBAGENT can never own another folder. A
+ * top-level SESSION can — `ctx.agents.create()` honours `meta.cwd` and does not
+ * derive it from a parent. Folder scoping therefore belongs to sessions.
+ *
+ * NOT YET: peers cannot message each other through this plugin. The kernel's
+ * `send_message` only connects a direct parent and child, and peers are siblings.
+ * The primitive that would carry it (`Agent.steer()` / `followup()`) has no
+ * adjacency check, but the shared stream, fan-out and reply path are separate
+ * work.
+ *
+ * @module dsh-xw-agents
+ */
+
+import z from '@deepseek-ai/schemastery'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path'
+import {
+  memberDirectory,
+  memberSessionId,
+  parseRooms,
+  resolveRoom,
+  serializeRooms,
+} from './rooms.js'
+
+export { memberDirectory, memberSessionId, parseRooms, resolveRoom, serializeRooms }
+
+export const name = 'dsh-xw-agents'
+
+/**
+ * Services this plugin needs. `agents` is the Agent factory that creates member
+ * sessions; `tools` is the model-facing registry. Nothing here touches
+ * `ctx.subagents` — that is the official delegation surface's job.
+ */
+export const inject = ['agents', 'tools']
+
+/**
+ * Whether the resolved schemastery can mark a Config field live-editable.
+ *
+ * `dsh-settings` projects volatile fields and nothing else, so a field that is not
+ * volatile never appears in the settings form. The copy the kernel loads has
+ * `.volatile()`; an older copy resolved beside a workspace checkout does not, and
+ * calling it would throw while this module is evaluated. Probe once, degrade to a
+ * plain (restart-to-apply) field, and warn from `apply`.
+ */
+const LIVE_CAPABLE = typeof z.boolean().volatile === 'function'
+
+/** Mark one Config field live-editable, where the schema library allows it. */
+function live(schema) {
+  return LIVE_CAPABLE ? schema.volatile() : schema
+}
+
+/**
+ * The well-known key cosmokit puts on a live config reference.
+ *
+ * `.volatile()` puts a stable reference in the applied config rather than the
+ * value; the reference answers the current snapshot through `get()`.
+ */
+const VOLATILE_REF = Symbol.for('cosmokit.volatile.write')
+
+/** Whether a config value is a live reference rather than a plain snapshot. */
+function isLive(value) {
+  return typeof value === 'object' && value !== null && VOLATILE_REF in value
+}
+
+/**
+ * Read one applied-config field.
+ *
+ * The field is a live reference when `Config` declared it volatile, and a plain
+ * value when the config arrived without schema resolution. Reading a live
+ * reference directly would hand every type guard an object and silently fall
+ * through to the defaults, so both shapes funnel through here.
+ */
+function readField(config, key) {
+  const value = config?.[key]
+  return isLive(value) && typeof value.get === 'function' ? value.get() : value
+}
+
+/**
+ * Where resolved room identities persist across process restarts.
+ *
+ * The inline member list a model supplies is deliberately never written into the
+ * plugin config, so without this sidecar every room's member-id resolution dies with
+ * the process: after a restart `send_task("theta")` could no longer find the session
+ * that `create_room` had handed out, and the caller would have to remember raw
+ * session ids. `DSH_PROFILE_DIR` scopes the file to this profile.
+ */
+function registryPath() {
+  const profile = process.env.DSH_PROFILE_DIR
+  const base = typeof profile === 'string' && profile.length > 0 ? profile : join(homedir(), '.dsh')
+  return join(base, 'agent-org-rooms.json')
+}
+
+/**
+ * The room table, as a JSON string.
+ *
+ * A string rather than a nested schema because the settings form renders one
+ * control per field: a string becomes a textarea a user can paste a whole table
+ * into. `parseRooms` owns validation and names every offending entry and field.
+ */
+export const Config = z.object({
+  rooms: live(z.string().default('[]')).description(
+    'Room table as a JSON array. A room is a project whose members are peer SESSIONS, each with its own '
+    + 'folder and model. Each entry: id (required), name, description, root, coordinator, members[] '
+    + '(member: id required, name, dir, provider, model, reasoningEffort, maxTokens, approval, permission, brief).',
+  ),
+  groupRooms: live(z.boolean().default(false)).description(
+    'Create one Workspace per room and attach its members. Default OFF: the sidebar workspace navigation '
+    + 'does not list sessions created by a plugin, so a group row renders empty and only adds clutter. With it '
+    + 'off, room membership is carried by the session title prefix, the room colour mark and list_rooms instead.',
+  ),
+})
+
+/**
+ * The harness's supported JSON Schema subset, checked before registration.
+ *
+ * A faithful re-implementation of `assertSupportedJsonSchema`
+ * (`@deepseek-ai/dsh-tools/lib/types/json-schema.js`) over the shape this plugin
+ * emits. It exists because the offline suite cannot reach the real registry, and a
+ * violation here is not cosmetic: a schema the provider cannot compile fails EVERY
+ * model request in EVERY session with `INVALID_REQUEST`, not just the calls that
+ * would have used the tool.
+ *
+ * Two mistakes motivated it, both rejected below:
+ *   - `required: true` on a scalar property (it must be an object-level array);
+ *   - `additionalProperties` carrying a sub-schema instead of a boolean. The
+ *     latter is the one that reached a live profile: it compiles to
+ *     `type: null` for the provider, which then rejects every request.
+ *
+ * @param schema - candidate schema.
+ * @param at - diagnostic path.
+ * @returns the first violation, or undefined when the subset accepts it.
+ */
+export function schemaViolation(schema, at = 'schema') {
+  const SUPPORTED_TYPES = ['object', 'array', 'string', 'number', 'integer', 'boolean', 'null']
+  const CONSTRAINT_KEYWORDS = ['type', 'oneOf', 'properties', 'required', 'additionalProperties', 'items', 'enum', 'const']
+  const ANNOTATION_KEYWORDS = ['description', 'title', 'default', 'examples']
+  const OBJECT_ONLY = ['properties', 'required', 'additionalProperties']
+
+  if (schema === null || typeof schema !== 'object' || Array.isArray(schema)) return `${at} must be a schema object`
+
+  for (const key of Object.keys(schema)) {
+    if (CONSTRAINT_KEYWORDS.includes(key) || ANNOTATION_KEYWORDS.includes(key)) continue
+    return `${at}.${key} is not a supported keyword`
+  }
+  if (schema.description !== undefined && typeof schema.description !== 'string') return `${at}.description must be a string`
+
+  const hasType = Object.hasOwn(schema, 'type')
+  const hasOneOf = Object.hasOwn(schema, 'oneOf')
+  if (hasType && hasOneOf) return `${at} cannot declare both type and oneOf`
+  if (!hasType && !hasOneOf) return `${at} must declare type or oneOf`
+
+  if (hasOneOf) {
+    for (const key of [...OBJECT_ONLY, 'items', 'enum', 'const']) {
+      if (Object.hasOwn(schema, key)) return `${at}.${key} is not supported beside oneOf`
+    }
+    if (!Array.isArray(schema.oneOf) || schema.oneOf.length < 2) return `${at}.oneOf must hold at least two schemas`
+    for (const [index, child] of schema.oneOf.entries()) {
+      const violation = schemaViolation(child, `${at}.oneOf[${String(index)}]`)
+      if (violation !== undefined) return violation
+    }
+    return undefined
+  }
+
+  if (typeof schema.type !== 'string' || !SUPPORTED_TYPES.includes(schema.type)) {
+    return Array.isArray(schema.type)
+      ? `${at}.type must be a single type string`
+      : `${at}.type must be one of ${SUPPORTED_TYPES.join('/')} (got ${JSON.stringify(schema.type)})`
+  }
+  const type = schema.type
+
+  for (const key of OBJECT_ONLY) {
+    if (Object.hasOwn(schema, key) && type !== 'object') return `${at}.${key} is not supported on type "${type}"`
+  }
+  if (Object.hasOwn(schema, 'items') && type !== 'array') return `${at}.items is not supported on type "${type}"`
+  if (Object.hasOwn(schema, 'enum') && type === 'object') return `${at}.enum is not supported on type "object"`
+  if (Object.hasOwn(schema, 'const') && type === 'object') return `${at}.const is not supported on type "object"`
+
+  if (type === 'object') {
+    if (Object.hasOwn(schema, 'required')) {
+      if (!Array.isArray(schema.required) || schema.required.some((entry) => typeof entry !== 'string')) {
+        return `${at}.required must be an array of strings (a scalar \`required: true\` is not supported)`
+      }
+    }
+    if (Object.hasOwn(schema, 'additionalProperties') && typeof schema.additionalProperties !== 'boolean') {
+      return `${at}.additionalProperties must be a boolean — a sub-schema here breaks provider compilation`
+    }
+    if (Object.hasOwn(schema, 'properties')) {
+      if (schema.properties === null || typeof schema.properties !== 'object' || Array.isArray(schema.properties)) {
+        return `${at}.properties must be an object of schemas`
+      }
+      for (const [key, child] of Object.entries(schema.properties)) {
+        const violation = schemaViolation(child, `${at}.properties.${key}`)
+        if (violation !== undefined) return violation
+      }
+    }
+    for (const key of schema.required ?? []) {
+      if (!Object.hasOwn(schema.properties ?? {}, key)) return `${at}.required names "${key}" which is not in properties`
+    }
+  }
+
+  if (type === 'array' && Object.hasOwn(schema, 'items')) {
+    const violation = schemaViolation(schema.items, `${at}.items`)
+    if (violation !== undefined) return violation
+  }
+
+  return undefined
+}
+
+/**
+ * Throw when a schema the harness will reject is about to be registered.
+ *
+ * Failing here is the loud outcome: a bad schema that reaches the registry turns
+ * into a provider-side `INVALID_REQUEST` on every request, which reads as "the
+ * whole assistant stopped working" rather than as a plugin defect.
+ */
+function assertSchema(schema, at) {
+  const violation = schemaViolation(schema, at)
+  if (violation !== undefined) throw new Error(`agent-org: unsupported tool schema: ${violation}`)
+}
+
+/**
+ * Parse per-member overrides written as delimited pairs.
+ *
+ * The harness schema subset has no way to declare an object with arbitrary keys
+ * (`additionalProperties` must be a boolean), so an override MAP cannot be a tool
+ * parameter at all. A delimited string keeps the capability inside the subset.
+ * @param raw - the raw argument.
+ * @param field - argument name, for diagnostics.
+ * @param splitOn - delimiter between the member key and the value.
+ * @param separator - delimiter between entries.
+ * @returns entries in declaration order.
+ */
+export function parseOverridePairs(raw, field, splitOn, separator) {
+  const text = typeof raw === 'string' ? raw.trim() : ''
+  if (text.length === 0) return []
+  const pairs = []
+  for (const chunk of text.split(separator)) {
+    const entry = chunk.trim()
+    if (entry.length === 0) continue
+    const index = entry.indexOf(splitOn)
+    if (index <= 0) {
+      throw new Error(`agent-org: \`${field}\` entry ${JSON.stringify(entry)} must read "<member>${splitOn}<value>"`)
+    }
+    const key = entry.slice(0, index).trim()
+    const value = entry.slice(index + splitOn.length).trim()
+    if (key.length === 0 || value.length === 0) {
+      throw new Error(`agent-org: \`${field}\` entry ${JSON.stringify(entry)} has an empty half`)
+    }
+    pairs.push([key, value])
+  }
+  return pairs
+}
+
+/** The `create_room` parameter schema. */
+const CREATE_ROOM_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['room'],
+  properties: {
+    room: {
+      type: 'string',
+      description: 'Room id (or display name). Used as the room identity and as the sidebar title prefix. '
+        + 'May be omitted only when the room table defines exactly one room.',
+    },
+    members: {
+      type: 'string',
+      description: 'Inline room definition as a JSON array of member objects, e.g. '
+        + '\'[{"id":"planner","name":"策划","brief":"..."},{"id":"backend"}]\'. '
+        + 'Supplying this defines the room on the spot, so the room table does not have to be filled in first. '
+        + 'Member fields: id (required), name, description, dir, provider, model, reasoningEffort, maxTokens, '
+        + 'approval (ask|never — never keeps a headless member from stalling on an approval nobody answers), '
+        + 'permission (the permission preset handed to permissionPresets.set before the first turn: `auto` = Full '
+        + 'access with a per-call model review, or read-only / workspace-write / danger-full-access), '
+        + 'preset (the agent mode, e.g. standard / ptc / minimal / cordis; omitted = inherit the leader), brief.',
+    },
+    mode: {
+      type: 'string',
+      enum: ['native', 'sessions'],
+      description: 'How members are created. "native" (default) starts each member as a kernel CONTINUABLE SUBAGENT '
+        + 'of the calling session: dsh-context 的「编队」页会自动把它画进家族树，用户可从会话头部的子代理目录打开、'
+        + '续聊、停止它，它每一轮的最终回答自动回到调用者。 "sessions" is the legacy mode that creates standalone root '
+        + 'sessions (only for adopting rooms created before this switch).',
+    },
+    coordinator: {
+      type: 'string',
+      description: 'Member id that acts as the room coordinator. It gets the room-level sidebar title '
+        + 'and is marked as the lead; membership itself stays flat.',
+    },
+    root: {
+      type: 'string',
+      description: 'Absolute room root directory, overriding the room table. Every member folder is created under it.',
+    },
+    briefs: {
+      type: 'string',
+      description: 'Optional per-member first message as "<member>=<text>" entries separated by newlines. '
+        + 'Overrides the room table\'s `brief` for the members named.',
+    },
+    models: {
+      type: 'string',
+      description: 'Optional per-member model override as "<member>=<provider>/<model>" entries separated by commas.',
+    },
+    presets: {
+      type: 'string',
+      description: 'Optional per-member agent preset (mode) override as "<member>=<preset>" entries separated by commas, '
+        + 'e.g. "planner=minimal,backend=cordis". A member with no override uses its room-table `preset`, else inherits '
+        + 'the leader\'s mode. A member\'s own subagents inherit the member\'s mode automatically.',
+    },
+  },
+}
+
+/** The `create_room` output schema. */
+const CREATE_ROOM_OUTPUT = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['roomId', 'root', 'members'],
+  properties: {
+    roomId: { type: 'string' },
+    root: { type: 'string' },
+    members: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id', 'sessionId', 'dir', 'created', 'briefDelivered'],
+        properties: {
+          id: { type: 'string' },
+          sessionId: { type: 'string' },
+          dir: { type: 'string' },
+          route: { type: 'string' },
+          created: { type: 'boolean' },
+          briefDelivered: { type: 'boolean' },
+          briefStatus: { type: 'string' },
+          preset: { type: 'string' },
+          workdir: { type: 'string', description: 'Tool working directory applied to the member (its own folder).' },
+          titleState: { type: 'string' },
+          approval: {
+            type: 'string',
+            description: 'Approval policy now in force for the member: default, ask, never, or a failure note.',
+          },
+          permission: {
+            type: 'string',
+            description: 'Permission preset now in force (auto / read-only / workspace-write / danger-full-access), or a failure note.',
+          },
+        },
+      },
+    },
+  },
+}
+
+/** The `list_rooms` parameter schema. */
+const LIST_ROOMS_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {},
+}
+
+/**
+ * The `list_rooms` output schema.
+ *
+ * A room can come from two places and both must be listed, because a model asking
+ * "what rooms exist" has no way to tell which storage answered: the plugin config
+ * (`source: "config"`, durable but only filled in by hand) and the process registry
+ * (`source: "live"`, written by `create_room`, including inline rooms that are never
+ * written back into the config). Reporting only the config made a member see "No
+ * rooms are configured" while sitting inside a room it had just been dispatched to.
+ */
+const LIST_ROOMS_OUTPUT = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['rooms', 'count'],
+  properties: {
+    rooms: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id', 'source', 'members'],
+        properties: {
+          id: { type: 'string' },
+          source: { type: 'string', description: 'config or live.' },
+          name: { type: 'string' },
+          description: { type: 'string' },
+          root: { type: 'string' },
+          coordinator: { type: 'string' },
+          leader: { type: 'string', description: 'Session that dispatched this room, when recorded.' },
+          workspaceSessions: {
+            type: 'integer',
+            description: 'Sessions the room workspace reports it owns. Diagnostic: the sidebar groups by cwd, so this '
+              + 'number decides whether member sessions can ever appear under the room.',
+          },
+          members: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['id', 'dir', 'hasBrief', 'live', 'status'],
+              properties: {
+                id: { type: 'string' },
+                name: { type: 'string' },
+                dir: { type: 'string' },
+                provider: { type: 'string' },
+                model: { type: 'string' },
+                hasBrief: { type: 'boolean' },
+                sessionId: { type: 'string', description: 'Pass this to read_reply / send_task.' },                live: { type: 'boolean', description: 'Whether this process still holds the member agent.' },
+                status: { type: 'string', description: 'running / idle while live, otherwise detached.' },
+              },
+            },
+          },
+        },
+      },
+    },
+    count: { type: 'integer' },
+  },
+}
+
+/**
+ * Install the room tools.
+ * @param ctx - the plugin's context.
+ * @param config - the applied config.
+ */
+function apply(ctx, config) {
+  /** Current room table, parsed fresh so an edit and a syntax error are both visible immediately. */
+  const currentRooms = () => parseRooms(readField(config, 'rooms'))
+
+  /**
+   * Sessions this process created, keyed by room and member id.
+   *
+   * `create_room` accepts an INLINE member list, and an inline room is deliberately
+   * never written back into the plugin config — so the durable room table cannot
+   * resolve those member names afterwards. This map is what lets `send_task` and
+   * `read_reply` accept a member id for the current process lifetime; passing the
+   * session id returned by `create_room` always works, including after a reload.
+   */
+  const liveRooms = new Map()
+
+  /**
+   * Agent-preset (mode) requests for member sessions that are still being created.
+   *
+   * `agentPresets.select` refuses a session whose first turn already started, and a
+   * native subagent is created and prompted in one call. `agent/created` is the one
+   * moment the child exists but is still blank, so the request parks here and the
+   * listener below applies it there.
+   */
+  const pendingPresets = new Map()
+
+  /** Apply one parked preset request to a freshly created child before its first turn. */
+  async function applyRequestedPreset(agent) {
+    const request = pendingPresets.get(agent.id)
+    if (request === undefined) return
+    const presets = typeof ctx.get === 'function' ? ctx.get('agentPresets') : undefined
+    if (presets === undefined || typeof presets.select !== 'function') {
+      request.state = 'agentPresets unavailable'
+      return
+    }
+    try {
+      const selected = await presets.select(agent, request.preset)
+      request.state = `selected ${String(selected)}`
+    } catch (error) {
+      request.state = `failed: ${error instanceof Error ? error.message : String(error)}`
+    }
+  }
+  if (typeof ctx.on === 'function') {
+    ctx.on('agent/created', async (payload) => {
+      const agent = payload?.agent
+      if (agent === undefined || typeof agent.id !== 'string') return
+      try {
+        await applyRequestedPreset(agent)
+      } catch (error) {
+        ctx.logger?.warn?.(`[dsh-xw-agents] preset selection failed: ${String(error)}`)
+      }
+    })
+  }
+
+  /** Load the persisted room index. A missing or corrupt file is the normal first run. */
+  async function loadRegistry() {
+    let text
+    try {
+      text = await readFile(registryPath(), 'utf8')
+    } catch {
+      return
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      return
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
+    for (const [roomId, room] of Object.entries(parsed)) {
+      if (room === null || typeof room !== 'object' || !Array.isArray(room.members)) continue
+      liveRooms.set(roomId, {
+        root: typeof room.root === 'string' ? room.root : undefined,
+        leader: typeof room.leader === 'string' ? room.leader : undefined,
+        native: room.native === true,
+        members: room.members
+          .filter((member) => member !== null && typeof member === 'object'
+            && typeof member.id === 'string' && typeof member.sessionId === 'string')
+          .map((member) => ({
+            id: member.id,
+            sessionId: member.sessionId,
+            ...typeof member.route === 'string' ? { route: member.route } : {},
+          })),
+      })
+    }
+  }
+
+  /** Persist the room index; a failure must not invalidate sessions that already exist. */
+  async function saveRegistry() {
+    try {
+      const path = registryPath()
+      await mkdir(dirname(path), { recursive: true })
+      const plain = {}
+      for (const [roomId, room] of liveRooms) plain[roomId] = room
+      await writeFile(path, `${JSON.stringify(plain, null, 2)}\n`, 'utf8')
+      return path
+    } catch {
+      return undefined
+    }
+  }
+
+  // Tools await this before resolving a member id, so a call that arrives while the
+  // index is still loading never fails just because it was early.
+  const registryReady = loadRegistry()
+
+  /**
+   * The report inbox: what first-level members push, keyed by dispatcher session.
+   *
+   * A report is not something the USER said. Delivering one as a user message made it
+   * (a) look like the user had typed it, (b) queue behind the dispatcher's running turn
+   * as steering input, and (c) disappear when the dispatcher was not live. The inbox
+   * keeps every report durable instead: `report` appends here and wakes the dispatcher
+   * with ONE short line only while that dispatcher is idle (a busy dispatcher collects
+   * at its next step, so nothing queues), and `collect_reports` hands the bodies over as
+   * an ordinary tool result inside the dispatcher's own turn.
+   */
+  const REPORT_KEEP = 50
+  const reportInbox = new Map()
+
+  /** Persisted sidecar beside the room index; same profile scoping, same tolerance. */
+  function inboxPath() {
+    return join(dirname(registryPath()), 'agent-org-reports.json')
+  }
+
+  /** Load the persisted inbox. A missing or corrupt file is the normal first run. */
+  async function loadInbox() {
+    let text
+    try {
+      text = await readFile(inboxPath(), 'utf8')
+    } catch {
+      return
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      return
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
+    for (const [leaderId, rows] of Object.entries(parsed)) {
+      if (!Array.isArray(rows)) continue
+      const kept = rows.filter((row) => row !== null && typeof row === 'object'
+        && typeof row.text === 'string' && typeof row.kind === 'string'
+        && typeof row.at === 'number')
+      if (kept.length > 0) reportInbox.set(leaderId, kept.slice(-REPORT_KEEP))
+    }
+  }
+
+  /** Persist the inbox; the in-memory copy stays authoritative for this process. */
+  async function saveInbox() {
+    try {
+      const path = inboxPath()
+      await mkdir(dirname(path), { recursive: true })
+      const plain = {}
+      for (const [leaderId, rows] of reportInbox) if (rows.length > 0) plain[leaderId] = rows
+      await writeFile(path, `${JSON.stringify(plain, null, 2)}\n`, 'utf8')
+    } catch {
+      // A sidecar that cannot be written must not invalidate the report just accepted.
+    }
+  }
+
+  const inboxReady = loadInbox()
+
+  /**
+   * The fixed part of every first-level brief.
+   *
+   * Routing is the one thing that must never depend on the model's judgement: a
+   * member that reports to the wrong session is worse than one that reports to
+   * nobody. So the dispatcher's identity is stated in the brief AND the `report`
+   * tool derives its target from the registry rather than accepting one — there is
+   * no parameter a model could fill in wrongly.
+   * @param roomId - room identity.
+   * @param memberId - member identity inside the room.
+   * @param sessionId - the member's own session.
+   * @param dir - the member's folder.
+   * @param leaderId - the dispatching session, or undefined when unknown.
+   * @returns the contract text prepended to a brief.
+   */
+  function memberPreamble({ roomId, memberId, sessionId, dir, leaderId, native }) {
+    return [
+      '[agent-org] You are a FIRST-LEVEL member agent.',
+      // The kernel classifies every unreparented session as a ROOT session, so the runtime
+      // reminder calls a member "the root agent" named "lead". That describes the SESSION
+      // GRAPH, not the org chart — without this line a member can believe it is the leader
+      // and start issuing work of its own.
+      native === true
+        ? 'You run as a kernel subagent of the leader session named below. Ignore any runtime reminder that calls '
+          + 'you "the root agent" or "lead": you are a first-level MEMBER and the leader is your dispatcher. '
+          + 'Never take over the leader role.'
+        : 'Your session is a ROOT session only in the kernel sense, so a runtime reminder may call you "the root agent" '
+          + 'and "lead". Ignore that wording: you are a first-level MEMBER, and your dispatcher is the leader session '
+          + 'named below. Never take over the leader role.',
+      `room=${roomId}; member=${memberId}; your session=${sessionId}; folder=${dir}`,
+      `Your dispatcher is the leader session ${leaderId ?? '(unknown)'}. The report tool always reaches that dispatcher.`,
+      'If a task message starts with a 工作项 id (for example "[工作项 task-3]"), claim it first with team_task_update '
+        + '(action="claim", task_id=<id>), do the work, then mark it complete (action="complete") before you report. '
+        + 'That shared board is what the fleet view shows as work items; skipping it hides your work from the org.',
+      native === true
+        ? 'Because you are a kernel subagent, the last assistant message of each turn is delivered to the dispatcher '
+          + 'automatically: do NOT report a finished delivery, that would deliver it twice. Call report ONLY to (a) raise '
+          + 'a blocker, or (b) ask the dispatcher for a decision or an action only it can take. Never send '
+          + 'acknowledgements, plans, or progress notes. Fix what you can by yourself, then answer once, in at most 15 lines.'
+        : 'Call report ONLY to (a) hand over a finished delivery, (b) raise a blocker, or (c) ask the dispatcher for a decision or '
+          + 'an action only it can take. Never send acknowledgements, plans, or progress notes: each report costs a full turn on '
+          + 'both sides and delivers nothing. Fix what you can by yourself, then report once, in at most 15 lines.',
+      'Do not message other agents directly and do not assume another room can hear you: if coordination is needed, report it and let your dispatcher route it.',
+      'Work only inside your folder. The user may open your session and speak to you at any time.',
+      'You CAN verify the running UI yourself with the official Computer Use tools: cua_driver_native__get_window_state '
+        + '(accessibility tree plus screenshot), cua_driver_native__click and cua_driver_native__type_text. Chromium content '
+        + 'usually ignores a background click: if a click changes nothing, re-issue the same click with '
+        + 'delivery_mode:"foreground" once, then take a fresh snapshot to verify. Installing, enabling, disabling or '
+        + 'removing a plugin and reloading the page belong to the dispatcher — ask for that in a report, then verify again.',
+    ].join('\n')
+  }
+
+  /**
+   * Resolve the room and member a session belongs to.
+   * @param sessionId - any session id.
+   * @returns the owning room record, its leader, and the member row.
+   */
+  function roomOf(sessionId) {
+    for (const [roomId, room] of liveRooms) {
+      const member = room.members.find((entry) => entry.sessionId === sessionId)
+      if (member !== undefined) return { roomId, room, member }
+    }
+    return undefined
+  }
+
+  /**
+   * Resolve a model-supplied target to a session id.
+   * @param target - member id or a `session-…` id.
+   * @param roomId - optional room id to disambiguate a repeated member id.
+   * @returns the resolved identity, or undefined when nothing matches.
+   */
+  function resolveMember(target, roomId) {
+    const value = String(target ?? '').trim()
+    if (value.startsWith('session-')) return { sessionId: value }
+    const wanted = value.toLowerCase()
+    const candidates = []
+    for (const [id, room] of liveRooms) {
+      if (roomId !== undefined && id.toLowerCase() !== roomId.toLowerCase()) continue
+      candidates.push({ roomId: id, members: room.members })
+    }
+    for (const room of currentRooms()) {
+      if (roomId !== undefined && room.id.toLowerCase() !== roomId.toLowerCase()) continue
+      candidates.push({
+        roomId: room.id,
+        members: room.members.map((member) => ({ id: member.id, sessionId: memberSessionId(room, member) })),
+      })
+    }
+    for (const room of candidates) {
+      const hit = room.members.find((member) => String(member.id).toLowerCase() === wanted)
+      if (hit !== undefined) return { sessionId: hit.sessionId, roomId: room.roomId }
+    }
+    return undefined
+  }
+
+  /**
+   * Build the `setup` callback that binds a preset composition onto a member.
+   *
+   * The model-facing tool set comes from the preset COMPOSITION, and only this
+   * callback can mount it: `agentPresets.mount(agentCtx, id)` attaches the preset's
+   * rows to the unpublished Agent's own scope. A session whose header merely names a
+   * preset comes up with only the profile-level tools — a member like that cannot
+   * read, write or run anything, which is what "I have no write tool" meant.
+   * @param presets - the agent-presets service.
+   * @param explicit - preset the caller chose, or undefined to reuse the recorded one.
+   * @returns the setup callback.
+   */
+  function presetSetup(presets, explicit) {
+    return async (agentCtx, agent) => {
+      const id = explicit ?? (typeof presets.presetForSession === 'function'
+        ? presets.presetForSession(agent.session)
+        : null)
+      if (id === null || id === undefined) return
+      await presets.mount(agentCtx, id)
+    }
+  }
+
+  /**
+   * The kernel subagent service, when this deployment actually provides it.
+   *
+   * A missing service is not silently downgraded: `mode: "native"` is the default, and
+   * a member that quietly came up as a standalone session would look correct in
+   * `list_rooms` yet stay invisible to the family tree the whole org is built around.
+   * @returns the service, or undefined.
+   */
+  function subagentService() {
+    return typeof ctx.get === 'function' ? ctx.get('subagents') : undefined
+  }
+
+  /** Wait briefly for a freshly started child's Agent to be published. */
+  async function waitForAgent(sessionId, timeoutMs) {
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      const agent = ctx.agents.get(sessionId)
+      if (agent !== undefined) return agent
+      if (Date.now() >= deadline) return undefined
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+  }
+
+  /**
+   * Start one room member as a kernel CONTINUABLE SUBAGENT of the calling session.
+   *
+   * This is the point of native mode: the runtime records the child in the leader's
+   * catalog, so dsh-context's fleet view, the session-header subagent catalog,
+   * `subagents.sendMessage`, and the automatic completion notice all work without our
+   * own UI or inbox machinery. `label` is the human description shown in that catalog,
+   * `name` is the sibling-unique model-facing name; both come from the room table.
+   * @param options - resolved member description plus the calling context.
+   * @returns the member row reported by `create_room`.
+   */
+  async function activateNativeMember({ room, member, dir, sessionId, route, agentOptions, preset, brief, parent, exec }) {
+    const subagents = subagentService()
+    if (subagents === undefined || typeof subagents.startActivation !== 'function') {
+      throw new Error('agent-org: mode "native" needs the subagent service (dsh-subagent plus an in-process '
+        + 'provider). Pass mode: "sessions" to fall back to standalone member sessions.')
+    }
+    const providerName = ['spawn', 'fork'].find((name) => typeof subagents.getProvider === 'function'
+      && subagents.getProvider(name) !== undefined)
+    if (providerName === undefined) {
+      throw new Error('agent-org: no in-process subagent provider is registered (expected "spawn" or "fork")')
+    }
+    const preamble = memberPreamble({
+      roomId: room.id,
+      memberId: member.id,
+      sessionId,
+      dir,
+      leaderId: parent.id,
+      native: true,
+    })
+    const task = brief === undefined
+      ? 'There is no task yet. Reply with one short line and do not call any tool until the dispatcher sends work.'
+      : brief
+    const content = [{ type: 'text', text: `${preamble}\n\n${task}` }]
+    const name = member.id.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '')
+    const activationOptions = {
+      provider: providerName,
+      label: member.name ?? member.id,
+      name,
+      childId: sessionId,
+      cwd: dir,
+      prompt: content,
+      parent,
+      signal: exec.signal,
+      delivery: 'parent',
+      ...preset === undefined ? {} : { agentPreset: preset },
+      ...agentOptions === undefined ? {} : { agentOptions },
+    }
+    let created = true
+    // Park the mode request before creation: `agent/created` fires while the child is
+    // still blank, and `select` is refused once the activation's prompt starts a turn.
+    if (preset !== undefined) pendingPresets.set(sessionId, { preset, state: 'pending' })
+    try {
+      await subagents.startActivation(activationOptions)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (!/already exists|duplicate|reserved/i.test(message)) {
+        pendingPresets.delete(sessionId)
+        throw new Error(`agent-org: could not start native member "${member.id}": ${message}`)
+      }
+      // Adoption: the child is durable and outlived the process that created it. Sending
+      // into its inbox resumes it under this tree without creating a second session; its
+      // recorded mode is already in the log and cannot be changed by a later selection.
+      created = false
+      pendingPresets.delete(sessionId)
+      await subagents.sendMessage(parent, sessionId, content, { signal: exec.signal })
+    }
+    // Policy must be in force before the member's first tool call. The runtime may already
+    // be running the opening brief, so this is best-effort and reported back.
+    const child = await waitForAgent(sessionId, 3000)
+    let permissionState = member.permission === undefined ? 'default' : 'pending'
+    if (member.permission !== undefined && child !== undefined) {
+      const presets = typeof ctx.get === 'function' ? ctx.get('permissionPresets') : undefined
+      if (presets === undefined || typeof presets.set !== 'function') {
+        permissionState = `${member.permission} (permissionPresets unavailable)`
+      } else {
+        try {
+          presets.set(child.session, member.permission)
+          permissionState = member.permission
+        } catch (error) {
+          permissionState = `${member.permission} (failed: ${error instanceof Error ? error.message : String(error)})`
+        }
+      }
+    } else if (member.permission !== undefined) {
+      permissionState = `${member.permission} (child not live yet)`
+    }
+    let approvalState = member.approval === undefined ? 'default' : 'pending'
+    if (member.approval !== undefined && child !== undefined) {
+      const approval = typeof ctx.get === 'function' ? ctx.get('approval') : undefined
+      if (approval === undefined || typeof approval.setPolicy !== 'function') {
+        approvalState = `${member.approval} (service unavailable)`
+      } else {
+        try {
+          approval.setPolicy(child, member.approval)
+          approvalState = member.approval
+        } catch (error) {
+          approvalState = `${member.approval} (failed: ${error instanceof Error ? error.message : String(error)})`
+        }
+      }
+    } else if (member.approval !== undefined) {
+      approvalState = `${member.approval} (child not live yet)`
+    }
+    // Publish before the member's brief settles, so `send_task` can already resolve it.
+    const roomRecord = liveRooms.get(room.id)
+    if (roomRecord !== undefined && !roomRecord.members.some((entry) => entry.sessionId === sessionId)) {
+      roomRecord.members.push({
+        id: member.id,
+        sessionId,
+        ...route === undefined ? {} : { route: `${route.provider}/${route.model}` },
+      })
+    }
+    // Report what actually happened to the requested mode, not just what was asked:
+    // an adopted session keeps its recorded preset and a failed selection must stay visible.
+    let presetState = 'inherited from leader'
+    if (preset !== undefined) {
+      const request = pendingPresets.get(sessionId)
+      presetState = `${preset} (${request?.state ?? (created ? 'pending' : 'existing session keeps its recorded mode')})`
+      pendingPresets.delete(sessionId)
+    }
+    return {
+      id: member.id,
+      sessionId,
+      dir,
+      ...route === undefined ? {} : { route: `${route.provider}/${route.model}` },
+      created,
+      briefDelivered: true,
+      briefStatus: created ? 'native activation' : 'native adoption',
+      preset: presetState,
+      workdir: dir,
+      titleState: 'native label',
+      approval: approvalState,
+      permission: permissionState,
+    }
+  }
+
+  /**
+   * Deliver one message to a member and report what the turn actually did.
+   *
+   * `followup()` is a silent no-op when the wake cannot be served, and the driver
+   * swallows turn failures, so "the call returned" is never evidence. The only
+   * honest signals are the session log (in-memory `seq` grows as the turn appends)
+   * and `turn/end` with its reason.
+   * @param agent - live member agent.
+   * @param text - model-visible message text.
+   * @param waitMs - how long to watch before reporting `running`.
+   * @returns the settled status string and how many events were appended.
+   */
+  async function deliverAndObserve(agent, text, waitMs) {
+    const turnErrors = []
+    const offError = typeof agent.ctx?.on === 'function'
+      ? agent.ctx.on('agent/error', (payload) => {
+        const error = payload?.error
+        turnErrors.push(error instanceof Error ? error.message : String(error ?? 'unknown'))
+      })
+      : undefined
+    const startSeq = agent.session.seq
+    let deliverFailure
+    try {
+      agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+    } catch (error) {
+      deliverFailure = error instanceof Error ? error.message : String(error)
+    }
+    // `waitMs: 0` is the fire-and-forget form the event-driven round protocol needs:
+    // hand the task over and return, so a leader can dispatch to several first-level
+    // agents without serializing on each one. Collection happens later through
+    // `read_reply`, or through `wait_agent` on the leader's own side.
+    if (deliverFailure === undefined && !(waitMs > 0)) {
+      return { status: 'delivered (not observed)', appended: 0 }
+    }
+    const deadline = Date.now() + Math.max(1000, Math.min(Number.isFinite(waitMs) ? waitMs : 10000, 120000))
+    let grew = false
+    let ended
+    while (deliverFailure === undefined && Date.now() < deadline) {
+      if (agent.session.seq > startSeq) {
+        grew = true
+        ended = agent.session
+          .snapshotEvents(startSeq, agent.session.seq)
+          .find((event) => event.type === 'turn/end')
+        if (ended !== undefined || turnErrors.length > 0) break
+      }
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 200))
+    }
+    if (typeof offError === 'function') offError()
+    const appended = agent.session.seq - startSeq
+    const reason = ended?.data?.reason
+    const status = deliverFailure !== undefined
+      ? `deliver failed: ${deliverFailure}`
+      : reason !== undefined
+        ? (reason.kind === 'completed'
+          ? `done (+${appended} events)`
+          : reason.kind === 'error'
+            ? `failed: ${String(reason.error?.message ?? 'model error').slice(0, 300)}`
+            : `ended: ${String(reason.kind)}`)
+        : grew
+          ? `running (+${appended} events)`
+          : turnErrors.length > 0
+            ? `failed: ${turnErrors[0]}`
+            : `not-started (status ${typeof agent.status === 'string' ? agent.status : 'unknown'}, +${appended} events)`
+    return { status, appended }
+  }
+
+  /**
+   * Read one member's committed log through persistence, for a member that is no
+   * longer live (an earlier process created it, or this plugin was reloaded).
+   * @param sessionId - member session id.
+   * @returns the events, or undefined when persistence is unavailable.
+   */
+  async function readEventsFromDisk(sessionId) {
+    const persistence = typeof ctx.get === 'function' ? ctx.get('sessionPersistence') : undefined
+    if (persistence === undefined || typeof persistence.open !== 'function') return undefined
+    let handle
+    try {
+      handle = await persistence.open(sessionId, 'read')
+      const loaded = await handle.read(0)
+      return loaded?.events
+    } catch {
+      return undefined
+    } finally {
+      try {
+        await handle?.close?.()
+      } catch {
+        // A read handle that fails to close must not hide the events we already read.
+      }
+    }
+  }
+
+  assertSchema(CREATE_ROOM_PARAMETERS, 'create_room.parameters')
+  assertSchema(CREATE_ROOM_OUTPUT, 'create_room.output')
+  assertSchema(LIST_ROOMS_PARAMETERS, 'list_rooms.parameters')
+  assertSchema(LIST_ROOMS_OUTPUT, 'list_rooms.output')
+
+  ctx.tools.register({
+    name: 'create_room',
+    description: 'Create a room: one project whose members are first-level agents. By default (mode "native") every '
+      + 'member is started as a kernel CONTINUABLE SUBAGENT of the calling session, so dsh-context 的「编队」页自动把它'
+      + '画进家族树，用户可以随时从会话头部的子代理目录打开、续聊、停止它，它每一轮的最终回答自动回到调用者。 Each '
+      + 'member has its own working folder and its own model route. The legacy mode "sessions" creates standalone root '
+      + 'sessions instead (only for adopting rooms created before the switch). Call this once per project; calling it '
+      + 'again adopts the same children instead of creating duplicates. The room table must already describe the room.',
+    parameters: CREATE_ROOM_PARAMETERS,
+    output: {
+      schema: CREATE_ROOM_OUTPUT,
+      render: (_args, value) => [{
+        type: 'text',
+        text: [
+          `Room ${value.roomId} at ${value.root}:`,
+          ...value.members.map((member) => `- ${member.id} -> ${member.sessionId} in ${member.dir}`
+            + ` (${member.route ?? 'inherited route'}${member.created ? ', created' : ', adopted'}`
+            + `${member.briefDelivered ? `, brief delivered (status ${member.briefStatus ?? 'unknown'})` : ''}`
+            + `${member.preset === undefined ? '' : `, preset: ${member.preset}`}`
+            + `${member.workdir === undefined ? '' : `, cwd: ${member.workdir}`}`
+            + `${member.approval === undefined ? '' : `, approval: ${member.approval}`}`
+            + `${member.permission === undefined ? '' : `, permission: ${member.permission}`}`
+            + `${member.titleState === undefined ? '' : `, title: ${member.titleState}`})`),
+        ].join('\n'),
+      }],
+    },
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const parent = exec.agent
+      if (parent === undefined) throw new Error('create_room requires a calling agent')
+
+      const requestedMode = typeof args.mode === 'string' ? args.mode.trim().toLowerCase() : 'native'
+      if (requestedMode !== 'native' && requestedMode !== 'sessions') {
+        throw new Error(`agent-org: unknown mode "${String(args.mode)}" (expected "native" or "sessions")`)
+      }
+      const subagents = requestedMode === 'native' ? subagentService() : undefined
+      const nativeReady = requestedMode === 'native'
+        && subagents !== undefined
+        && typeof subagents.startActivation === 'function'
+
+      const rooms = currentRooms()
+      const requestedRoom = typeof args.room === 'string' ? args.room.trim() : ''
+      // An inline `members` definition makes the room self-contained: without it the
+      // room table must already describe the room, which is the single biggest
+      // usability obstacle for a one-off test.
+      const inlineMembers = typeof args.members === 'string' ? args.members.trim() : ''
+      let room
+      if (inlineMembers.length > 0) {
+        if (requestedRoom.length === 0) throw new Error('agent-org: `members` requires `room` to name the room')
+        let parsed
+        try {
+          parsed = JSON.parse(inlineMembers)
+        } catch (error) {
+          throw new Error(`agent-org: \`members\` is not valid JSON (${error instanceof Error ? error.message : String(error)})`)
+        }
+        const inlineRoom = {
+          id: requestedRoom,
+          members: parsed,
+          ...typeof args.coordinator === 'string' && args.coordinator.trim().length > 0
+            ? { coordinator: args.coordinator.trim() }
+            : {},
+        }
+        // Reuse the table parser so an inline definition is validated exactly like a
+        // configured one — same diagnostics, same rules.
+        room = parseRooms(JSON.stringify([inlineRoom]))[0]
+      } else {
+        // One room is the common case and naming it adds nothing, so an empty `room`
+        // selects it. More than one room and the caller must say which.
+        const fromTable = requestedRoom.length === 0
+          ? (rooms.length === 1 ? rooms[0] : undefined)
+          : resolveRoom(rooms, requestedRoom)
+        if (fromTable === undefined) {
+          const known = rooms.length === 0
+            ? '(the room table is empty — pass `members` to define one inline, or fill Settings → Plugins → Agent Org)'
+            : rooms.map((entry) => `"${entry.id}"`).join(', ')
+          const why = requestedRoom.length === 0
+            ? `this deployment defines ${String(rooms.length)} rooms, so \`room\` is required`
+            : `unknown room "${requestedRoom}"`
+          throw new Error(`agent-org: ${why}. Known rooms: ${known}`)
+        }
+        room = fromTable
+        // A coordinator may be supplied per call even when the table omits it.
+        if (room.coordinator === undefined
+          && typeof args.coordinator === 'string' && args.coordinator.trim().length > 0) {
+          room = { ...room, coordinator: args.coordinator.trim() }
+        }
+      }
+
+      const modelOverrides = new Map()
+      for (const [memberKey, spec] of parseOverridePairs(args.models, 'models', '=', ',')) {
+        const slash = spec.indexOf('/')
+        if (slash <= 0 || slash === spec.length - 1) {
+          throw new Error(`agent-org: \`models\` entry "${memberKey}" must name "provider/model"`)
+        }
+        modelOverrides.set(memberKey.toLowerCase(), {
+          provider: spec.slice(0, slash).trim(),
+          model: spec.slice(slash + 1).trim(),
+        })
+      }
+      const briefOverrides = new Map()
+      for (const [memberKey, text] of parseOverridePairs(args.briefs, 'briefs', '=', '\n')) {
+        briefOverrides.set(memberKey.toLowerCase(), text)
+      }
+      const presetOverrides = new Map()
+      for (const [memberKey, spec] of parseOverridePairs(args.presets, 'presets', '=', ',')) {
+        presetOverrides.set(memberKey.toLowerCase(), spec)
+      }
+
+      // Override keys may be a member id or its display name; normalise both to the
+      // lowercase id so every later lookup is by one key.
+      const canonicalMemberId = new Map()
+      for (const member of room.members) {
+        canonicalMemberId.set(member.id.toLowerCase(), member.id.toLowerCase())
+        if (member.name !== undefined) canonicalMemberId.set(member.name.toLowerCase(), member.id.toLowerCase())
+      }
+      const normaliseKeys = (overrides, field) => {
+        const normalised = new Map()
+        for (const [key, value] of overrides) {
+          const id = canonicalMemberId.get(key)
+          if (id === undefined) {
+            const known = room.members.map((member) => `"${member.id}"`).join(', ')
+            throw new Error(`agent-org: \`${field}\` names "${key}", but room "${room.id}" has no such member. Members: ${known}`)
+          }
+          normalised.set(id, value)
+        }
+        return normalised
+      }
+      const resolvedModels = normaliseKeys(modelOverrides, 'models')
+      const resolvedBriefs = normaliseKeys(briefOverrides, 'briefs')
+      const resolvedPresets = normaliseKeys(presetOverrides, 'presets')
+
+      // A requested mode must name a preset this deployment actually declares: silently
+      // creating a member whose preset does not exist would fall back to the deployment
+      // default and look like the request worked.
+      const requestedPresets = new Set([
+        ...resolvedPresets.values(),
+        ...room.members.flatMap((member) => member.preset === undefined ? [] : [member.preset]),
+        ...room.preset === undefined ? [] : [room.preset],
+      ])
+      if (requestedPresets.size > 0) {
+        const presets = typeof ctx.get === 'function' ? ctx.get('agentPresets') : undefined
+        if (presets === undefined || typeof presets.list !== 'function') {
+          throw new Error('agent-org: `presets` needs the agentPresets service, which this deployment does not mount')
+        }
+        const declared = await presets.list()
+        const known = new Map((Array.isArray(declared) ? declared : []).map((row) => [String(row?.id), row]))
+        for (const wanted of requestedPresets) {
+          if (!known.has(wanted)) {
+            const ids = [...known.keys()].map((id) => `"${id}"`).join(', ') || '(none declared)'
+            throw new Error(`agent-org: unknown agent preset "${wanted}". Declared modes: ${ids}`)
+          }
+        }
+      }
+
+      // The room root: an explicit argument, else the table's `root`, else the
+      // calling session's workspace. Absolute, because the kernel refuses a
+      // relative session cwd.
+      const rootCandidate = typeof args.root === 'string' && args.root.trim().length > 0
+        ? args.root.trim()
+        : room.root
+      const base = parent.session.header.cwd ?? process.cwd()
+      const root = rootCandidate === undefined ? base : resolvePath(base, rootCandidate)
+
+      // A child needs the `agent-preset/selected` EVENT, not just a header field:
+      // the model-facing tool set is composed from that event, so a session whose
+      // header merely names a preset comes up with almost no tools. That is why a
+      // member could see only room/board/screenshot tools and correctly reported it
+      // had no `write`. The official subagent manager appends the same event on its
+      // child for the same reason.
+      const leaderPreset = parent.session.header.agentPreset
+      const members = []
+      // One observation budget for the whole room, not one per member: creating five
+      // members must not take five waits. Each brief gets whatever is left of the
+      // shared window, so the last member still returns promptly even when the first
+      // one's turn is long.
+      const observeDeadline = Date.now() + 15000
+      // Register the room BEFORE any brief is delivered.
+      //
+      // A brief can make its member call `report` within a second, and `report` resolves
+      // its dispatcher from this registry — registering the room after the loop made the
+      // very first report come back as "this session is not a first-level member of any
+      // room". Members are appended one by one as their sessions exist.
+      liveRooms.set(room.id, { root, leader: parent.id, members: [], native: nativeReady })
+      // A member's model is ITS OWN choice, not the leader's.
+      //
+      // Falling back to the parent's live selection would make "术业有专攻" vanish:
+      // every member would just mirror the leader and this would be no different
+      // from the official one-model-per-tree behaviour. The room therefore names
+      // each member's route (`provider`/`model` in the room table, or the `models`
+      // override), and a member with no named route simply keeps the deployment
+      // default instead of silently inheriting.
+      for (const member of room.members) {
+        const override = resolvedModels.get(member.id.toLowerCase())
+        const route = override ?? (member.provider !== undefined && member.model !== undefined
+          ? { provider: member.provider, model: member.model }
+          : undefined)
+        const extra = {
+          ...member.reasoningEffort === undefined ? {} : { reasoningEffort: member.reasoningEffort },
+          ...member.maxTokens === undefined ? {} : { maxTokens: member.maxTokens },
+        }
+        const agentOptions = route === undefined
+          ? (Object.keys(extra).length === 0 ? undefined : extra)
+          : { provider: route.provider, model: route.model, ...extra }
+
+        // The member's mode. Undefined means "inherit the leader" for a native member;
+        // a standalone (legacy) session has no inheritance, so it falls back explicitly.
+        const memberPreset = resolvedPresets.get(member.id.toLowerCase()) ?? member.preset ?? room.preset
+
+        const dir = resolvePath(root, memberDirectory(member))
+        await mkdir(dir, { recursive: true })
+
+        const sessionId = memberSessionId(room, member)
+        if (nativeReady) {
+          // The native path owns its own reporting (completion notice), policy application,
+          // registry publication and worker-directory handling, so every legacy branch
+          // below — root-session creation, preset mounting, followup delivery — is skipped.
+          members.push(await activateNativeMember({
+            room,
+            member,
+            dir,
+            sessionId,
+            route,
+            agentOptions,
+            preset: memberPreset,
+            brief: resolvedBriefs.get(member.id.toLowerCase()) ?? member.brief,
+            parent,
+            exec,
+          }))
+          continue
+        }
+        // A standalone member session has no parent to inherit from, so an unset mode
+        // keeps the historical behaviour: the leader's mode is mounted explicitly.
+        const preset = memberPreset ?? leaderPreset
+        const live = ctx.agents.get(sessionId)
+        let created = live === undefined
+        /** How the preset composition was bound; reported back so a tool-less member is visible. */
+        let setupState = 'none'
+
+        if (created) {
+          // A MEMBER IS A ROOT SESSION: no `origin`, no `parentSession`, no
+          // `parentAgent`. Any one of those makes the kernel classify the session
+          // as subagent-owned, and the UI's own prompt delivery is then refused
+          // with `session/agent-busy` — the member would exist but be unreachable.
+          // The tool set comes from the PRESET COMPOSITION, which only the setup
+          // callback can bind: `agentPresets.mount(agentCtx, id)` attaches the preset's
+          // rows to the unpublished Agent's own scope. Creating a session with a preset
+          // NAME in its header is not enough — that member comes up with only the
+          // profile-level tools (observed: 11 tools, no read/write/edit/shell, so it
+          // correctly refused to write a file). The official subagent path binds the
+          // child the same way.
+          const presets = typeof ctx.get === 'function' ? ctx.get('agentPresets') : undefined
+          const bindPreset = preset !== undefined && presets !== undefined
+            && typeof presets.mount === 'function'
+          if (!bindPreset && preset !== undefined) setupState = 'unbound (no agentPresets.mount)'
+          const mountPreset = bindPreset
+            ? async (agentCtx) => {
+              try {
+                await presets.mount(agentCtx, preset)
+                setupState = 'mounted'
+              } catch (error) {
+                setupState = `failed: ${error instanceof Error ? error.message : String(error)}`
+                throw error
+              }
+            }
+            : undefined
+          try {
+            await ctx.agents.create({
+              sessionId,
+              meta: {
+                // HEADER cwd is the ROOM ROOT, not the member folder.
+                //
+                // The sidebar groups sessions by canonical header cwd, and the workspace's
+                // `sessionIds` getter filters by that same index — so a member whose header
+                // cwd is `root/member` can never appear under the room workspace no matter
+                // how often `attachSession` is called (measured: ws=0 for every room). The
+                // member's own folder is applied as the TOOL working directory right after
+                // creation, which is how the official subagent path gives a child its cwd.
+                cwd: root,
+                ...preset === undefined ? {} : { agentPreset: preset },
+              },
+              ...agentOptions === undefined ? {} : { agentOptions },
+              ...mountPreset === undefined ? {} : { setup: mountPreset },
+              // NO `signal: exec.signal`. The factory keeps the caller signal's abort
+              // listener attached for the agent's WHOLE lifetime, not just creation
+              // (`agent-loop` initializeAgent: `callerSignal.addEventListener('abort',
+              // onCallerAbort)` and the abort controller feeds `ReactLoopAgent`). A
+              // tool-call signal therefore turns a long-lived member session into a
+              // corpse the moment this tool call settles: the brief's wake becomes a
+              // silent no-op (`wakeDriver` returns immediately on an aborted lifetime
+              // signal) and the member's log never gets past its header event. That is
+              // exactly what "brief delivered" but a one-event session log means.
+            })
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            if (!/already exists/i.test(message)) throw error
+            // A member's session is DURABLE and outlives this plugin process. After any
+            // reload nothing is live, so `create` collides with the stored session id —
+            // adopt the member by RESUMING it, or the room could never be re-dispatched
+            // (observed: `session "…" already exists`, and every later brief/setting is
+            // unreachable). A resume keeps the header, the folder and the history; the
+            // preset is re-mounted through the same setup callback, and neither the
+            // title nor the preset-selection event is re-applied below.
+            if (setupState === 'none' && preset !== undefined) setupState = 'resuming'
+            await ctx.agents.resume({
+              resumeSessionId: sessionId,
+              ...agentOptions === undefined ? {} : { agentOptions },
+              ...mountPreset === undefined ? {} : { setup: mountPreset },
+            })
+            created = false
+          }
+        }
+
+        const agent = ctx.agents.get(sessionId)
+        if (agent === undefined) {
+          throw new Error(`agent-org: member "${member.id}" session ${sessionId} was created but is not registered`)
+        }
+
+        // Apply the preset as a DURABLE EVENT on first creation. Appending before the
+        // brief matters: tools resolve at step preparation, so the event has to be in
+        // the log before the first turn opens.
+        let presetState = preset === undefined ? 'none' : `${preset} (${setupState})`
+        if (created && preset !== undefined) {
+          try {
+            agent.session.append('agent-preset/selected', { agentPreset: preset })
+          } catch (error) {
+            presetState = `${presetState}; selection failed: ${error instanceof Error ? error.message : String(error)}`
+          }
+        }
+
+        // Give the session a room-scoped title so the SIDEBAR shows who is under
+        // whom. This is presentation only: the hierarchy lives in the title string,
+        // not in the session graph, so nothing else in the app changes and another
+        // session's view is untouched.
+        //
+        // Only on the creation pass: a title the user renamed by hand must survive a
+        // later `create_room` that merely adopts the same session.
+        //
+        // The outcome is reported rather than swallowed — a silently missing title is
+        // exactly the kind of "it looks like it did nothing" failure that is hard to
+        // diagnose from the UI.
+        let titleState = 'not-created'
+        if (created) {
+          const titles = typeof ctx.get === 'function' ? ctx.get('sessionTitle') : undefined
+          if (titles === undefined || typeof titles.rename !== 'function') {
+            titleState = 'service-unavailable'
+          } else {
+            const isCoordinator = room.coordinator !== undefined
+              && room.coordinator.toLowerCase() === member.id.toLowerCase()
+            const label = member.name ?? member.id
+            try {
+              titles.rename(agent.session, `[${room.id}] ${isCoordinator ? '★ ' : ''}${label}`)
+              titleState = 'set'
+            } catch (error) {
+              titleState = `failed: ${error instanceof Error ? error.message : String(error)}`
+            }
+          }
+        }
+
+        // Scope the tools to the member's OWN folder. The session header keeps the room
+        // root so the sidebar can group the whole team; this call is what keeps writes
+        // inside `root/member`, so two members still cannot trample each other.
+        let workdirState = 'room-root'
+        if (created && dir !== root) {
+          const workingDirectory = typeof ctx.get === 'function' ? ctx.get('workingDirectory') : undefined
+          if (workingDirectory === undefined || typeof workingDirectory.set !== 'function') {
+            workdirState = 'room-root (workingDirectory service unavailable)'
+          } else {
+            try {
+              await workingDirectory.set(agent, dir, exec.signal)
+              workdirState = dir
+            } catch (error) {
+              workdirState = `room-root (set failed: ${error instanceof Error ? error.message : String(error)})`
+            }
+          }
+        }
+
+        // Sandbox mode is NOT settable from here.
+        //
+        // Measured: appending a `permission/preset` event changes the log but NOT the
+        // live agent's policy, and a resumed agent still reads the deployment default
+        // — `sandboxPolicy` exposes only a reader, so the three-way control in the
+        // composer is the only writer. A member therefore keeps the deployment sandbox
+        // (`workspace-write` by default) and a dispatcher cannot widen it.
+
+        // Permission preset: the sandbox + approval bundle the composer's selector writes.
+        //
+        // `permissionPresets.set(session, name)` is the SAME write path the UI uses, and it is
+        // what makes `auto` reachable from a dispatch: Auto's fixed bundle is Full access plus
+        // the `ask` approval policy, and every tool call is then reviewed by the member's own
+        // model before it runs. That is the difference between "a member that cannot write
+        // outside its folder" and "a member that can, with a per-call risk gate". Must run
+        // BEFORE the brief: the preset has to be recorded before the first turn opens.
+        let permissionState = member.permission === undefined ? 'default' : 'pending'
+        if (member.permission !== undefined) {
+          const presets = typeof ctx.get === 'function' ? ctx.get('permissionPresets') : undefined
+          if (presets === undefined || typeof presets.set !== 'function') {
+            permissionState = `${member.permission} (permissionPresets unavailable)`
+          } else {
+            try {
+              presets.set(agent.session, member.permission)
+              permissionState = member.permission
+            } catch (error) {
+              permissionState = `${member.permission} (failed: ${error instanceof Error ? error.message : String(error)})`
+            }
+          }
+        }
+
+        // Per-member approval policy.
+        //
+        // A member runs HEADLESS: an `ask` request waits for a human who may never look
+        // at that session, which is the most common way a dispatched member stalls. A
+        // room can therefore declare `approval: "never"` per member. The policy is a
+        // durable session transition (`approval.setPolicy`), not a creation flag, so it
+        // also applies to an adopted member that was created earlier.
+        let approvalState = member.approval === undefined ? 'default' : 'pending'
+        if (member.approval !== undefined) {
+          const approval = typeof ctx.get === 'function' ? ctx.get('approval') : undefined
+          if (approval === undefined || typeof approval.setPolicy !== 'function') {
+            approvalState = `${member.approval} (service unavailable)`
+          } else {
+            try {
+              approval.setPolicy(agent, member.approval)
+              approvalState = member.approval
+            } catch (error) {
+              approvalState = `${member.approval} (failed: ${error instanceof Error ? error.message : String(error)})`
+            }
+          }
+        }
+
+        // Publish this member before its brief runs, for the same reason the room is
+        // published before the loop: `report` must already resolve it.
+        const roomRecord = liveRooms.get(room.id)
+        if (roomRecord !== undefined && !roomRecord.members.some((entry) => entry.sessionId === sessionId)) {
+          roomRecord.members.push({
+            id: member.id,
+            sessionId,
+            // Record the route here, not just in the tool result: `list_rooms` reads this
+            // registry, and a live room that reported "deployment default route" for a
+            // member that was explicitly put on another provider was simply lying.
+            ...route === undefined ? {} : { route: `${route.provider}/${route.model}` },
+          })
+        }
+
+        const brief = resolvedBriefs.get(member.id.toLowerCase()) ?? member.brief
+        let briefDelivered = false
+        // One delivery path for the opening brief and for later `send_task` calls, so
+        // "delivered" always means the same thing: the turn was observed, not merely
+        // requested. See deliverAndObserve for why returning from `followup` proves
+        // nothing.
+        let briefStatus = 'not-sent'
+        if (brief !== undefined && created) {
+          const outcome = await deliverAndObserve(
+            agent,
+            `${memberPreamble({
+              roomId: room.id,
+              memberId: member.id,
+              sessionId,
+              dir,
+              leaderId: parent.id,
+            })}\n\n${brief}`,
+            Math.max(1000, observeDeadline - Date.now()),
+          )
+          briefDelivered = true
+          briefStatus = outcome.status
+        }
+
+        members.push({
+          id: member.id,
+          sessionId,
+          dir,
+          ...route === undefined ? {} : { route: `${route.provider}/${route.model}` },
+          created,
+          briefDelivered,
+          briefStatus,
+          preset: presetState,
+          workdir: workdirState,
+          titleState,
+          approval: approvalState,
+          permission: permissionState,
+        })
+      }
+
+      // Remember the resolved identities for this process: `send_task` and
+      // `read_reply` must be able to take the member id the model just used.
+      liveRooms.set(room.id, {
+        root,
+        // The dispatching session. Recorded so `report` never has to guess a target
+        // and so the record survives a restart.
+        leader: parent.id,
+        native: nativeReady,
+        members: members.map((entry) => ({
+          id: entry.id,
+          sessionId: entry.sessionId,
+          ...entry.route === undefined ? {} : { route: entry.route },
+        })),
+      })
+      await saveRegistry()
+
+      // Optional: group the room as one DSH workspace.
+      //
+      // OFF by default. Measured: the Host registry accounts the members correctly
+      // (`workspace.sessionIds.length === 2`, and it survives a restart), the client's
+      // own workspace snapshot carries the same ids, and the sessions are present in its
+      // session list — yet the sidebar's workspace navigation renders the group empty and
+      // selecting it reveals nothing. Nothing on the plugin side can fix that layer, so a
+      // group row would only be a permanently empty folder. Room membership is carried by
+      // the `[room]` title prefix, the per-room colour mark in the sidebar and list_rooms.
+      const groupRooms = readField(config, 'groupRooms') === true
+      const registry = groupRooms && typeof ctx.get === 'function'
+        ? ctx.get('workspaceRegistry')
+        : undefined
+      if (registry !== undefined && typeof registry.create === 'function') {
+        try {
+          // A room workspace has to READ as a team, not as another project folder.
+          // The room id is the identity, so it leads; the coordinator (when the room
+          // names one) sits right after it, because that is the session the user will
+          // look for first.
+          const coordinatorMember = room.coordinator === undefined
+            ? undefined
+            : members.find((entry) => entry.id.toLowerCase() === room.coordinator.toLowerCase())
+          const label = `房间 ${room.id}`
+            + (room.name !== undefined && room.name !== room.id ? ` · ${room.name}` : '')
+            + (coordinatorMember === undefined ? '' : ` · ${coordinatorMember.id}`)
+          let workspace = typeof registry.resolveByPath === 'function'
+            ? await registry.resolveByPath(root)
+            : undefined
+          if (workspace === undefined || workspace === null) {
+            workspace = await registry.create(root, label)
+          } else if (typeof workspace.rename === 'function') {
+            // An adopted room keeps its sessions but takes the current label, so the
+            // grouping rule can improve without recreating anything.
+            try {
+              await workspace.rename(label)
+            } catch {
+              // A workspace that already carries a user-chosen name must win.
+            }
+          }
+          // Coordinator first, then declaration order: expanding the room shows the
+          // person in charge at the top.
+          const ordered = [
+            ...members.filter((entry) => coordinatorMember !== undefined && entry.id === coordinatorMember.id),
+            ...members.filter((entry) => coordinatorMember === undefined || entry.id !== coordinatorMember.id),
+          ]
+          for (const entry of ordered) {
+            if (typeof workspace?.attachSession === 'function') await workspace.attachSession(entry.sessionId)
+          }
+        } catch (error) {
+          // Grouping is presentation: a workspace that cannot be created must not
+          // invalidate sessions that already exist and are already usable.
+          ctx.logger?.warn?.(`agent-org: could not group room "${room.id}" into a workspace: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+
+      return { roomId: room.id, root, members }
+    },
+  })
+
+  /** Split a recorded `provider/model` route into the two schema fields. */
+  function splitRoute(route) {
+    if (typeof route !== 'string') return {}
+    const slash = route.indexOf('/')
+    if (slash <= 0 || slash === route.length - 1) return {}
+    return { provider: route.slice(0, slash), model: route.slice(slash + 1) }
+  }
+
+  /**
+   * Describe one member for both storage kinds, always with live truth.
+   */
+  const describeMember = (entry) => {
+    const agent = entry.sessionId === undefined ? undefined : ctx.agents.get(entry.sessionId)
+    return {
+      id: entry.id,
+      dir: entry.dir,
+      hasBrief: entry.hasBrief === true,
+      ...entry.name === undefined ? {} : { name: entry.name },
+      ...entry.provider === undefined ? {} : { provider: entry.provider },
+      ...entry.model === undefined ? {} : { model: entry.model },
+      ...entry.sessionId === undefined ? {} : { sessionId: entry.sessionId },
+      live: agent !== undefined,
+      status: agent === undefined
+        ? 'detached'
+        : (typeof agent.status === 'string' ? agent.status : 'unknown'),
+    }
+  }
+
+  ctx.tools.register({
+    name: 'list_rooms',
+    description: 'List the rooms this deployment defines and, for each member, the folder and model it owns. '
+      + 'Read this before calling `create_room`.',
+    parameters: LIST_ROOMS_PARAMETERS,
+    output: {
+      schema: LIST_ROOMS_OUTPUT,
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.count === 0
+          ? 'No rooms exist yet. Call create_room with an inline `members` list to create one.'
+          : value.rooms.map((room) => {
+              const head = `${room.id}${room.name === undefined ? '' : ` (${room.name})`}`
+                + ` [${room.source}]`
+                + `${room.workspaceSessions === undefined ? '' : ` ws=${String(room.workspaceSessions)}`}`
+                + `${room.root === undefined ? '' : ` @ ${room.root}`}`
+                + `${room.leader === undefined ? '' : ` — dispatched by ${room.leader}`}`
+                + `${room.coordinator === undefined ? '' : ` — coordinator ${room.coordinator}`}`
+              const body = room.members.map((member) => `  - ${member.id} (${member.status})`
+                + `${member.sessionId === undefined ? '' : ` -> ${member.sessionId}`}`
+                + `${member.provider !== undefined && member.model !== undefined
+                  ? ` — ${member.provider}/${member.model}`
+                  : ' — deployment default route'}`
+                + `${member.hasBrief ? '; has brief' : ''}`)
+              return [head, ...body].join('\n')
+            }).join('\n\n'),
+      }],
+    },
+    isConcurrencySafe: () => true,
+    execute() {
+      const rooms = []
+      const seen = new Set()
+      // Read the workspace registry once: the diagnostic below needs it per room.
+      const registry = typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : undefined
+      const owned = (rootPath) => {
+        if (registry === undefined || typeof registry.list !== 'function' || rootPath === undefined) return undefined
+        try {
+          const match = registry.list().find((workspace) => workspace.path === resolvePath(rootPath))
+          return match === undefined ? undefined : match.sessionIds.length
+        } catch {
+          return undefined
+        }
+      }
+      for (const room of currentRooms()) {
+        seen.add(room.id.toLowerCase())
+        const workspaceSessions = owned(room.root)
+        rooms.push({
+          id: room.id,
+          source: 'config',
+          ...workspaceSessions === undefined ? {} : { workspaceSessions },
+          ...room.name === undefined ? {} : { name: room.name },
+          ...room.description === undefined ? {} : { description: room.description },
+          ...room.root === undefined ? {} : { root: room.root },
+          ...room.coordinator === undefined ? {} : { coordinator: room.coordinator },
+          members: room.members.map((member) => describeMember({
+            id: member.id,
+            name: member.name,
+            dir: memberDirectory(member),
+            provider: member.provider,
+            model: member.model,
+            hasBrief: member.brief !== undefined,
+            sessionId: memberSessionId(room, member),
+          })),
+        })
+      }
+      for (const [roomId, record] of liveRooms) {
+        if (seen.has(roomId.toLowerCase())) continue
+        const workspaceSessions = owned(record.root)
+        rooms.push({
+          id: roomId,
+          source: 'live',
+          ...workspaceSessions === undefined ? {} : { workspaceSessions },
+          ...record.root === undefined ? {} : { root: record.root },
+          ...record.leader === undefined ? {} : { leader: record.leader },
+          members: record.members.map((member) => describeMember({
+            id: member.id,
+            dir: record.root === undefined ? '' : join(record.root, member.id),
+            hasBrief: false,
+            sessionId: member.sessionId,
+            ...splitRoute(member.route),
+          })),
+        })
+      }
+      return Promise.resolve({ rooms, count: rooms.length })
+    },
+  })
+
+  /**
+   * Send one more task to an existing member.
+   *
+   * This is the second half of the dispatch loop: `create_room` hands out the first
+   * brief, this hands out every later one. It accepts the member id used with
+   * `create_room` or the raw session id, and it revives a member created by an
+   * earlier process through `agents.resume` (binding the recorded preset again, or
+   * the revived member would come back tool-less).
+   */
+  const SEND_TASK_PARAMETERS = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['to', 'text'],
+    properties: {
+      to: { type: 'string', description: 'Member id from the room, or the member session id returned by create_room.' },
+      text: { type: 'string', description: 'The task itself, as the member should read it.' },
+      room: { type: 'string', description: 'Room id, when a member id exists in more than one room.' },
+      waitMs: {
+        type: 'integer',
+        description: 'How long to watch the turn before reporting it as running. Default 10000, max 120000. '
+          + 'Use 0 to deliver and return immediately (fire-and-forget); collect with read_reply afterwards.',
+      },
+      writeScopes: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional workspace-relative files or directories the member will touch. Registered on the shared '
+          + 'Team task board so overlapping work shows a native write-scope warning; advisory only.',
+      },
+    },
+  }
+
+  const SEND_TASK_OUTPUT = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['sessionId', 'resumed', 'status', 'appendedEvents'],
+    properties: {
+      sessionId: { type: 'string' },
+      resumed: { type: 'boolean', description: 'True when the member had to be resumed from disk before delivery.' },
+      status: { type: 'string', description: 'done / running / failed: … — the observed outcome, not the delivery call.' },
+      appendedEvents: { type: 'integer' },
+      taskId: {
+        type: 'string',
+        description: 'Shared Team task created for this dispatch (what the fleet page shows as a work item), when the '
+          + 'calling Session has Team mode enabled.',
+      },
+    },
+  }
+
+  /**
+   * Read a member's latest replies.
+   *
+   * The leader cannot see another Session's conversation, so without this tool the
+   * dispatch loop has no return path: the leader would have to ask the user to open
+   * the member and paste its answer back.
+   */
+  const READ_REPLY_PARAMETERS = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['from'],
+    properties: {
+      from: { type: 'string', description: 'Member id from the room, or the member session id.' },
+      room: { type: 'string', description: 'Room id, when a member id exists in more than one room.' },
+      messages: { type: 'integer', description: 'How many trailing assistant replies to return. Default 3, max 20.' },
+    },
+  }
+
+  const READ_REPLY_OUTPUT = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['sessionId', 'live', 'status', 'lastTurnEnd', 'replies'],
+    properties: {
+      sessionId: { type: 'string' },
+      live: { type: 'boolean', description: 'True when this process still holds the member live.' },
+      status: { type: 'string', description: 'Agent status while live, otherwise detached.' },
+      lastTurnEnd: { type: 'string', description: 'Kind of the last turn ending: completed, error, aborted, …' },
+      lastError: {
+        type: 'string',
+        description: 'The failure message of the last turn, when it ended with an error. Present so a leader can see '
+          + 'WHY a member failed without reading its session log.',
+      },
+      replies: {
+        type: 'array',
+        description: 'Trailing assistant text replies, oldest first.',
+        items: { type: 'string' },
+      },
+    },
+  }
+
+  assertSchema(SEND_TASK_PARAMETERS, 'send_task.parameters')
+  assertSchema(SEND_TASK_OUTPUT, 'send_task.output')
+  assertSchema(READ_REPLY_PARAMETERS, 'read_reply.parameters')
+  assertSchema(READ_REPLY_OUTPUT, 'read_reply.output')
+
+  ctx.tools.register({
+    name: 'send_task',
+    description: 'Send one more task to an existing first-level member and report how the delivery went. '
+      + 'Accepts the member id used with create_room, or its session id. A native member (the default mode) receives '
+      + 'the task through the kernel subagent inbox, so its next answer comes back to this session as an automatic '
+      + 'completion notice; a legacy standalone member is resumed and its turn is observed here instead. '
+      + 'When the calling Session has Team mode enabled, the dispatch is ALSO registered on the official shared task '
+      + 'board and the member is told to claim and complete it — that board is what the fleet page renders as work items.',
+    parameters: SEND_TASK_PARAMETERS,
+    output: {
+      schema: SEND_TASK_OUTPUT,
+      render: (_args, value) => [{
+        type: 'text',
+        text: `${value.sessionId}${value.resumed ? ' (resumed)' : ''}: ${value.status}`
+          + `, +${value.appendedEvents} events`
+          + (value.taskId === undefined ? '' : `, 工作项 ${value.taskId}`),
+      }],
+    },
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const roomId = typeof args.room === 'string' && args.room.trim().length > 0 ? args.room.trim() : undefined
+      await registryReady
+      const resolved = resolveMember(args.to, roomId)
+      if (resolved === undefined) {
+        throw new Error(`agent-org: no member matches "${String(args.to)}". Pass the member session id from create_room, `
+          + 'or call create_room first in this process so member ids resolve.')
+      }
+      const text = String(args.text ?? '')
+      const writeScopes = Array.isArray(args.writeScopes)
+        ? args.writeScopes.filter((entry) => typeof entry === 'string' && entry.trim().length > 0)
+        : []
+      // Every dispatch is registered on the OFFICIAL shared Team task board. That board is
+      // what dsh-context's fleet page reads for its work items, so without this a dispatch
+      // shows up only as a private message and the page invents its own "work item" rows.
+      // The board is best-effort: Team mode off, or a model without the team packages, must
+      // still receive the task.
+      let taskId
+      let taskNote = ''
+      const teams = typeof ctx.get === 'function' ? ctx.get('agentTeams') : undefined
+      if (teams !== undefined
+        && typeof teams.createTask === 'function'
+        && typeof teams.isEnabled === 'function'
+        && exec !== undefined
+        && exec.agent !== undefined) {
+        try {
+          if (teams.isEnabled(exec.agent)) {
+            const subject = text.split('\n').find((line) => line.trim().length > 0) ?? '派发任务'
+            const task = await teams.createTask(exec.agent, {
+              subject: `给 ${String(args.to)}：${subject.trim().slice(0, 80)}`,
+              description: text,
+              writeScopes,
+            }, exec.signal)
+            taskId = String(task.id)
+          }
+        } catch (error) {
+          taskNote = ` (shared task not created: ${error instanceof Error ? error.message : String(error)})`
+        }
+      }
+      const deliveredText = taskId === undefined
+        ? text
+        : [
+          `[工作项 ${taskId}] 这条任务已登记在共享任务板上：先用 team_task_update（task_id="${taskId}", action="claim"）`
+            + '认领，做完 action="complete"，再用 report 回报结果。',
+          '',
+          text,
+        ].join('\n')
+      // Native members first: the kernel owns delivery and the completion notice. A legacy
+      // root session is outside the tree, which is exactly the error that falls through.
+      const subagents = subagentService()
+      let nativeFailure
+      if (subagents !== undefined
+        && typeof subagents.sendMessage === 'function'
+        && exec !== undefined
+        && exec.agent !== undefined) {
+        try {
+          const messageId = await subagents.sendMessage(exec.agent, resolved.sessionId,
+            [{ type: 'text', text: deliveredText }], { signal: exec.signal })
+          return {
+            sessionId: resolved.sessionId,
+            resumed: false,
+            status: `native subagent message ${String(messageId)} accepted (its answer arrives as a completion notice)`
+              + taskNote,
+            appendedEvents: 0,
+            ...taskId === undefined ? {} : { taskId },
+          }
+        } catch (error) {
+          nativeFailure = error instanceof Error ? error.message : String(error)
+        }
+      }
+      let agent = ctx.agents.get(resolved.sessionId)
+      let resumed = false
+      if (agent === undefined) {
+        const presets = typeof ctx.get === 'function' ? ctx.get('agentPresets') : undefined
+        const handle = await ctx.agents.resume({
+          resumeSessionId: resolved.sessionId,
+          ...presets === undefined || typeof presets.mount !== 'function'
+            ? {}
+            : { setup: presetSetup(presets, undefined) },
+        })
+        agent = handle.agent
+        resumed = true
+      }
+      const waitMs = typeof args.waitMs === 'number' ? args.waitMs : 10000
+      const outcome = await deliverAndObserve(agent, deliveredText, waitMs)
+      return {
+        sessionId: resolved.sessionId,
+        resumed,
+        status: (nativeFailure === undefined
+          ? outcome.status
+          : `${outcome.status} (native routing unavailable: ${nativeFailure})`) + taskNote,
+        appendedEvents: outcome.appended,
+        ...taskId === undefined ? {} : { taskId },
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'read_reply',
+    description: 'Read the latest assistant replies of one member session, so the leader can collect results it '
+      + 'dispatched. Works for a live member and, through session persistence, for one created by an earlier process.',
+    parameters: READ_REPLY_PARAMETERS,
+    output: {
+      schema: READ_REPLY_OUTPUT,
+      render: (_args, value) => [{
+        type: 'text',
+        text: [
+          `${value.sessionId} — live=${String(value.live)} status=${value.status} lastTurnEnd=${value.lastTurnEnd}`,
+          ...value.lastError === undefined ? [] : [`lastError: ${value.lastError}`],
+          ...value.replies.length === 0
+            ? ['(no assistant reply yet)']
+            : value.replies.map((reply, index) => `[${String(index + 1)}] ${reply}`),
+        ].join('\n'),
+      }],
+    },
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      const roomId = typeof args.room === 'string' && args.room.trim().length > 0 ? args.room.trim() : undefined
+      await registryReady
+      const resolved = resolveMember(args.from, roomId)
+      if (resolved === undefined) {
+        throw new Error(`agent-org: no member matches "${String(args.from)}". Pass the member session id from create_room.`)
+      }
+      const limit = typeof args.messages === 'number' && args.messages > 0
+        ? Math.min(Math.floor(args.messages), 20)
+        : 3
+      const agent = ctx.agents.get(resolved.sessionId)
+      const events = agent !== undefined
+        ? agent.session.snapshotEvents(0, agent.session.seq)
+        : await readEventsFromDisk(resolved.sessionId)
+      if (events === undefined) {
+        throw new Error(`agent-org: member ${resolved.sessionId} is not live and its session log could not be read. `
+          + 'Open the session once in the UI, or use send_task to revive it.')
+      }
+      const replies = []
+      let lastTurnEnd = 'none'
+      let lastError
+      for (const event of events) {
+        if (event.type === 'assistant/message') {
+          const text = (event.data?.message?.content ?? [])
+            .filter((block) => block.type === 'text')
+            .map((block) => block.text)
+            .join('')
+            .trim()
+          // An assistant step that only calls tools has no text; it is not a reply.
+          if (text.length > 0) replies.push(text)
+        }
+        if (event.type === 'turn/end') {
+          const reason = event.data?.reason
+          lastTurnEnd = String(reason?.kind ?? 'unknown')
+          // Keep the reason of the LATEST failing turn: "error" alone tells a leader
+          // nothing actionable, and the message is the whole point of asking.
+          lastError = reason?.kind === 'error'
+            ? String(reason.error?.message ?? 'unknown model error')
+            : undefined
+        }
+      }
+      return {
+        sessionId: resolved.sessionId,
+        live: agent !== undefined,
+        status: agent !== undefined && typeof agent.status === 'string' ? agent.status : 'detached',
+        lastTurnEnd,
+        ...lastError === undefined ? {} : { lastError },
+        replies: replies.slice(Math.max(0, replies.length - limit)),
+      }
+    },
+  })
+
+  /**
+   * Report to the dispatcher — the push half of the loop.
+   *
+   * Deliberately has NO target parameter. The recipient is derived from the room
+   * registry (who dispatched this session), so "the report went to the wrong agent"
+   * is not a failure mode a model can produce. A subagent does not need this: the
+   * kernel's own `send_message` already connects it to its parent and to nothing
+   * else.
+   */
+  const REPORT_PARAMETERS = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['text'],
+    properties: {
+      kind: {
+        type: 'string',
+        enum: ['done', 'blocked', 'ask'],
+        description: 'Why you are reporting: a finished delivery (done), a blocker (blocked), or a decision/action only the '
+          + 'dispatcher can take (ask). Never report "received", "started", a plan, or progress — that is pure cost.',
+      },
+      text: {
+        type: 'string',
+        description: 'What your dispatcher needs to know, in at most 15 lines: the result, the blocker, or the request. '
+          + 'There is no target parameter on purpose — the dispatcher is derived from who dispatched you.',
+      },
+    },
+  }
+
+  /**
+   * Files this turn wrote or edited, taken from the reporter's own tool calls.
+   *
+   * The point is evidence, not prose: a member that says "done" is unverifiable, but a
+   * member whose report carries `write: <path>` can be checked by the leader without a
+   * follow-up question. Only the CURRENT turn counts — an earlier turn's files are
+   * already reported.
+   * @param session - the reporting member's session.
+   * @returns one `tool: path` line per distinct path, in call order.
+   */
+  function artifactSummary(session) {
+    const events = session.snapshotEvents(0, session.seq)
+    let turnStart = 0
+    for (const event of events) if (event.type === 'turn/start') turnStart = event.seq
+    const paths = new Map()
+    for (const event of events) {
+      if (event.seq <= turnStart || event.type !== 'tool/call') continue
+      const name = event.data?.name
+      if (name !== 'write' && name !== 'edit' && name !== 'apply_patch') continue
+      let args
+      try {
+        args = JSON.parse(event.data.arguments)
+      } catch {
+        continue
+      }
+      const path = args?.file_path ?? args?.path
+      if (typeof path === 'string' && path.length > 0) paths.set(path, name)
+    }
+    return [...paths.entries()].map(([path, tool]) => `${tool}: ${path}`)
+  }
+
+  const REPORT_OUTPUT = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['delivered', 'leader', 'room', 'kind', 'files', 'pending', 'notified', 'wake'],
+    properties: {
+      delivered: { type: 'boolean', description: 'The report was stored in the dispatcher inbox.' },
+      leader: { type: 'string', description: 'Session that owns the report.' },
+      room: { type: 'string' },
+      kind: { type: 'string', description: 'The kind recorded with the report: done, blocked, or ask.' },
+      files: {
+        type: 'array',
+        description: 'Files this turn wrote or edited, attached to the report automatically.',
+        items: { type: 'string' },
+      },
+      pending: { type: 'number', description: 'Reports now waiting in that dispatcher inbox.' },
+      notified: { type: 'boolean', description: 'Whether the dispatcher was woken with one short notice.' },
+      wake: {
+        type: 'string',
+        description: 'How the notice was delivered: steer (open turn, next step), followup (queued turn), or none.',
+      },
+    },
+  }
+
+  assertSchema(REPORT_PARAMETERS, 'report.parameters')
+  assertSchema(REPORT_OUTPUT, 'report.output')
+
+  ctx.tools.register({
+    name: 'report',
+    description: 'Report a finished delivery, a blocker, or a decision request to the agent that dispatched you. '
+      + 'The recipient is derived from the room registry, so a report cannot be addressed to the wrong session. '
+      + 'The body lands in that dispatcher inbox and is pulled with collect_reports — it never appears as a user '
+      + 'message — and the dispatcher is woken with one short notice. Send at most one short report per handover '
+      + 'and never an acknowledgement, plan, or progress note. First-level members use this instead of messaging other '
+      + 'agents directly; a subagent keeps using send_message to its parent.',
+    parameters: REPORT_PARAMETERS,
+    output: {
+      schema: REPORT_OUTPUT,
+      render: (_args, value) => [{
+        type: 'text',
+        text: `Stored in dispatcher ${value.leader} inbox as ${value.kind}`
+          + `${value.files.length === 0 ? '' : ` with ${value.files.length} file artifact(s)`}`
+          + ` (${value.pending} pending${value.notified ? ', dispatcher noticed' : ''}).`,
+      }],
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      await registryReady
+      const caller = exec.agent
+      if (caller === undefined) throw new Error('agent-org: report requires a calling agent')
+      const found = roomOf(caller.id)
+      if (found === undefined) {
+        throw new Error('agent-org: this session is not a first-level member of any room. A subagent reports to '
+          + 'its own parent with send_message; only room members report through this tool.')
+      }
+      const leaderId = found.room.leader
+      const kind = args.kind === 'blocked' || args.kind === 'ask' ? args.kind : 'done'
+      const files = artifactSummary(caller.session)
+      if (leaderId === undefined) {
+        throw new Error(`agent-org: room "${found.roomId}" has no recorded dispatcher. Run create_room once more `
+          + 'for this room so the leader session gets recorded.')
+      }
+      // The inbox is the receipt. It works whether or not the dispatcher is live, so a
+      // report can no longer be lost by a closed session, and the dispatcher is woken
+      // only while idle — a busy dispatcher pulls with `collect_reports` instead of
+      // receiving user steering.
+      await inboxReady
+      const record = {
+        at: Date.now(),
+        kind,
+        room: found.roomId,
+        from: found.member.id,
+        session: caller.id,
+        files: files.map((entry) => String(entry)),
+        text: String(args.text ?? '').slice(0, 8000),
+      }
+      const rows = reportInbox.get(leaderId) ?? []
+      rows.push(record)
+      reportInbox.set(leaderId, rows.slice(-REPORT_KEEP))
+      await saveInbox()
+      const pending = reportInbox.get(leaderId)?.length ?? 1
+      let notified = false
+      let wake = 'none'
+      const leader = ctx.agents.get(leaderId)
+      if (leader !== undefined) {
+        // The notice must reach a RUNNING dispatcher at its NEXT STEP.
+        //
+        // `followup` only queues for a later turn: DSH renders that as a queued draft
+        // ("Cmd/Ctrl+Enter 插话发送") that a human has to release, which is exactly the
+        // reported symptom — the member finished, the leader kept waiting, and the
+        // notice sat in the composer. `steer` is the primitive the UI's own 插话 button
+        // uses, so an open turn gets the line at its next step; an idle dispatcher has
+        // no step to steer and falls back to `followup`, which starts a turn.
+        const notice = createUserMessage({
+          content: [{
+            type: 'text',
+            text: `[agent-org inbox] ${pending} 条代理回报待取（最新：${record.room}/${record.from} · ${kind}）`
+              + ' → 调 collect_reports 取正文',
+          }],
+          source: { kind: 'user' },
+        })
+        const agents = typeof ctx.get === 'function' ? ctx.get('agents') : undefined
+        let turnOpen = false
+        try {
+          turnOpen = agents !== undefined && typeof agents.turnBoundaryOf === 'function'
+            && agents.turnBoundaryOf(leader.session).openTurnStartSeq !== null
+        } catch {
+          turnOpen = false
+        }
+        const steer = typeof leader.steer === 'function' ? leader.steer.bind(leader) : undefined
+        try {
+          if (turnOpen && steer !== undefined) {
+            steer(notice)
+            wake = 'steer'
+          } else {
+            leader.followup(notice)
+            wake = 'followup'
+          }
+          notified = true
+        } catch {
+          try {
+            leader.followup(notice)
+            wake = 'followup (steer failed)'
+            notified = true
+          } catch {
+            wake = 'none'
+            notified = false
+          }
+        }
+      }
+      return { delivered: true, leader: leaderId, room: found.roomId, kind, files, pending, notified, wake }
+    },
+  })
+
+  /**
+   * The pull half of the report loop.
+   *
+   * A report body never enters the dispatcher's conversation as user input: it waits in
+   * the inbox until the dispatcher asks for it, and arrives here as an ordinary tool
+   * result. This is also what makes several members reporting at once cost exactly one
+   * read instead of N interleaved turns.
+   */
+  const COLLECT_PARAMETERS = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      room: {
+        type: 'string',
+        description: 'Only drain the reports of this room id. Omit to drain every room.',
+      },
+    },
+  }
+
+  const COLLECT_OUTPUT = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['count', 'reports'],
+    properties: {
+      count: { type: 'number' },
+      reports: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['at', 'kind', 'room', 'from', 'session', 'files', 'text'],
+          properties: {
+            at: { type: 'number', description: 'Milliseconds since the epoch the report was accepted.' },
+            kind: { type: 'string', description: 'done, blocked, or ask.' },
+            room: { type: 'string' },
+            from: { type: 'string', description: 'Member id that reported.' },
+            session: { type: 'string', description: 'Reporting session id.' },
+            files: { type: 'array', items: { type: 'string' } },
+            text: { type: 'string', description: 'The report body, as the member wrote it.' },
+          },
+        },
+      },
+    },
+  }
+
+  assertSchema(COLLECT_PARAMETERS, 'collect_reports.parameters')
+  assertSchema(COLLECT_OUTPUT, 'collect_reports.output')
+
+  ctx.tools.register({
+    name: 'collect_reports',
+    description: 'Take every report first-level members pushed to THIS session and clear them from the inbox. '
+      + 'They arrive as a tool result instead of as user messages, so a report never looks like the user said it. '
+      + 'Call it when a short inbox notice arrives, and again before dispatching follow-ups. Reports survive restarts.',
+    parameters: COLLECT_PARAMETERS,
+    output: {
+      schema: COLLECT_OUTPUT,
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.count === 0
+          ? 'No pending reports.'
+          : value.reports
+            .map((row) => `[${row.kind}] room=${row.room} from=${row.from} session=${row.session} `
+              + `at=${new Date(row.at).toISOString()}`
+              + `${row.files.length === 0
+                ? ''
+                : `\nfiles:\n${row.files.map((entry) => `  - ${entry}`).join('\n')}`}`
+              + `\n${row.text}`)
+            .join('\n\n---\n\n'),
+      }],
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      await inboxReady
+      const caller = exec.agent
+      if (caller === undefined) throw new Error('agent-org: collect_reports requires a calling agent')
+      const wanted = typeof args.room === 'string' ? args.room.trim().toLowerCase() : ''
+      const rows = reportInbox.get(caller.id) ?? []
+      const taken = wanted.length === 0
+        ? rows
+        : rows.filter((row) => row.room.toLowerCase() === wanted)
+      if (taken.length > 0) {
+        const left = rows.filter((row) => !taken.includes(row))
+        if (left.length === 0) reportInbox.delete(caller.id)
+        else reportInbox.set(caller.id, left)
+        await saveInbox()
+      }
+      return { count: taken.length, reports: taken }
+    },
+  })
+
+  /**
+   * Delete one room and everything that only existed for it.
+   *
+   * A test room leaves four kinds of residue: the registry entry, the member session
+   * logs, the per-room Workspace the sidebar lists, and the root folder. Doing this by
+   * hand is how a "temporary" room becomes permanent clutter, so it is one guarded
+   * call: the caller must type `delete <roomId>`, and a session that belongs to the
+   * room may not delete it. Live member sessions are skipped rather than killed —
+   * deleting an open session's log would corrupt a running agent.
+   */
+  const DELETE_ROOM_PARAMETERS = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['room', 'confirm'],
+    properties: {
+      room: { type: 'string', description: 'Room id to delete.' },
+      confirm: {
+        type: 'string',
+        description: 'Type exactly "delete <roomId>" — the destructive step is deliberate and typed.',
+      },
+      removeFolder: {
+        type: 'boolean',
+        description: 'Also delete the room root folder. Default false (keep the files).',
+      },
+    },
+  }
+
+  const DELETE_ROOM_OUTPUT = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['room', 'sessions', 'workspace', 'folder', 'warnings'],
+    properties: {
+      room: { type: 'string' },
+      sessions: { type: 'array', items: { type: 'string' }, description: 'Member ids whose session log was removed.' },
+      workspace: { type: 'string', description: 'Workspace title deleted, or "none".' },
+      folder: { type: 'string', description: 'Folder removed, or "kept".' },
+      warnings: { type: 'array', items: { type: 'string' } },
+    },
+  }
+
+  assertSchema(DELETE_ROOM_PARAMETERS, 'delete_room.parameters')
+  assertSchema(DELETE_ROOM_OUTPUT, 'delete_room.output')
+
+  ctx.tools.register({
+    name: 'delete_room',
+    description: 'Delete one room: its registry entry, its member session logs, the Workspace the sidebar shows for '
+      + 'it, and optionally its root folder. Guarded by a typed confirmation and refused for a session that belongs '
+      + 'to the room. Live member sessions are skipped, never killed.',
+    parameters: DELETE_ROOM_PARAMETERS,
+    output: {
+      schema: DELETE_ROOM_OUTPUT,
+      render: (_args, value) => [{
+        type: 'text',
+        text: `Deleted room ${value.room}: ${String(value.sessions.length)} session log(s)`
+          + `${value.workspace === 'none' ? '' : `, workspace "${value.workspace}"`}`
+          + `, folder ${value.folder}`
+          + `${value.warnings.length === 0 ? '' : `\nWarnings:\n${value.warnings.map((w) => `- ${w}`).join('\n')}`}`,
+      }],
+    },
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      await registryReady
+      const roomId = String(args.room ?? '').trim()
+      const record = liveRooms.get(roomId)
+      if (record === undefined) throw new Error(`agent-org: unknown room "${roomId}" (list_rooms shows the live ones)`)
+      if (String(args.confirm ?? '') !== `delete ${roomId}`) {
+        throw new Error(`agent-org: pass confirm: "delete ${roomId}" to authorize deleting this room`)
+      }
+      const caller = exec.agent
+      // Only membership blocks this: deleting a room whose LEADER is the caller is the
+      // normal cleanup path (the leader session survives), while a member deleting its own
+      // room would delete its own session log underneath itself.
+      if (caller !== undefined && record.members.some((member) => member.sessionId === caller.id)) {
+        throw new Error('agent-org: this session is a member of that room; another session must delete it')
+      }
+      const warnings = []
+      const deleted = []
+
+      // Session logs: one directory per session. The persistence service knows the exact
+      // location, which beats re-deriving the JSONL backend's path encoding here.
+      const locations = new Map()
+      const persistence = typeof ctx.get === 'function' ? ctx.get('sessionPersistence') : undefined
+      if (persistence !== undefined && typeof persistence.list === 'function') {
+        try {
+          for (const snapshot of await persistence.list()) {
+            const path = snapshot?.location?.path
+            if (typeof path === 'string' && path.length > 0) locations.set(snapshot.header.id, path)
+          }
+        } catch (error) {
+          warnings.push(`session locations unavailable: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      } else {
+        warnings.push('sessionPersistence unavailable: session logs kept')
+      }
+      for (const member of record.members) {
+        if (ctx.agents.get(member.sessionId) !== undefined) {
+          warnings.push(`${member.id}: session is live, log kept`)
+          continue
+        }
+        const path = locations.get(member.sessionId)
+        if (path === undefined) {
+          warnings.push(`${member.id}: no stored location, log kept`)
+          continue
+        }
+        try {
+          await rm(path, { recursive: true, force: true })
+          deleted.push(member.id)
+        } catch (error) {
+          warnings.push(`${member.id}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+
+      // The sidebar Workspace, when this room ever created one.
+      let workspace = 'none'
+      const registry = typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : undefined
+      if (registry !== undefined && typeof registry.resolveByPath === 'function' && typeof registry.delete === 'function'
+        && typeof record.root === 'string') {
+        try {
+          const found = await registry.resolveByPath(record.root)
+          if (found !== undefined && found !== null) {
+            await registry.delete(found.id)
+            workspace = typeof found.title === 'string' ? found.title : String(found.id)
+          }
+        } catch (error) {
+          warnings.push(`workspace: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+
+      liveRooms.delete(roomId)
+      await saveRegistry()
+
+      // The folder, only when asked and only when it is not an ancestor of the caller.
+      let folder = 'kept'
+      if (args.removeFolder === true && typeof record.root === 'string' && isAbsolute(record.root)) {
+        const root = resolvePath(record.root)
+        const cwd = caller?.session?.header?.cwd
+        if (typeof cwd === 'string' && (root === resolvePath(cwd) || cwd.startsWith(root + sep))) {
+          warnings.push('folder kept: it contains the calling session working directory')
+        } else {
+          try {
+            await rm(root, { recursive: true, force: true })
+            folder = root
+          } catch (error) {
+            warnings.push(`folder: ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+      }
+
+      return { room: roomId, sessions: deleted, workspace, folder, warnings }
+    },
+  })
+
+  /**
+   * Remove Workspaces that outlive their rooms.
+   *
+   * `delete_room` removes the Workspace a room still points at, but an experiment that
+   * was cleaned up before this tool existed leaves only the sidebar row behind. This is
+   * the one remaining destructive step, guarded by its own typed confirmation and by
+   * exact-path matching (a path is deleted only when a Workspace is registered for it).
+   */
+  const PRUNE_PARAMETERS = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['paths', 'confirm'],
+    properties: {
+      paths: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Exact workspace root paths whose Workspace rows should be deleted.',
+      },
+      confirm: { type: 'string', description: 'Type exactly "prune workspaces".' },
+    },
+  }
+
+  const PRUNE_OUTPUT = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['deleted', 'warnings'],
+    properties: {
+      deleted: { type: 'array', items: { type: 'string' }, description: 'Deleted workspace titles.' },
+      warnings: { type: 'array', items: { type: 'string' } },
+    },
+  }
+
+  assertSchema(PRUNE_PARAMETERS, 'prune_workspaces.parameters')
+  assertSchema(PRUNE_OUTPUT, 'prune_workspaces.output')
+
+  ctx.tools.register({
+    name: 'prune_workspaces',
+    description: 'Delete the sidebar Workspace rows for the given exact root paths, for workspaces whose room is '
+      + 'already gone. Guarded by a typed confirmation; a path with no registered Workspace is reported, not invented.',
+    parameters: PRUNE_PARAMETERS,
+    output: {
+      schema: PRUNE_OUTPUT,
+      render: (_args, value) => [{
+        type: 'text',
+        text: `Deleted ${String(value.deleted.length)} workspace(s)`
+          + `${value.deleted.length === 0 ? '' : `: ${value.deleted.join(', ')}`}`
+          + `${value.warnings.length === 0 ? '' : `\nWarnings:\n${value.warnings.map((w) => `- ${w}`).join('\n')}`}`,
+      }],
+    },
+    isConcurrencySafe: () => false,
+    async execute(args) {
+      if (String(args.confirm ?? '') !== 'prune workspaces') {
+        throw new Error('agent-org: pass confirm: "prune workspaces" to authorize this')
+      }
+      const paths = Array.isArray(args.paths) ? args.paths.filter((entry) => typeof entry === 'string') : []
+      if (paths.length === 0) throw new Error('agent-org: `paths` must name at least one workspace root')
+      const registry = typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : undefined
+      if (registry === undefined || typeof registry.resolveByPath !== 'function' || typeof registry.delete !== 'function') {
+        throw new Error('agent-org: workspaceRegistry with resolveByPath/delete is unavailable')
+      }
+      const deleted = []
+      const warnings = []
+      for (const path of paths) {
+        try {
+          const found = await registry.resolveByPath(path)
+          if (found === undefined || found === null) {
+            warnings.push(`${path}: no workspace registered at that path`)
+            continue
+          }
+          const title = typeof found.title === 'string' && found.title.length > 0 ? found.title : String(found.id)
+          await registry.delete(found.id)
+          deleted.push(title)
+        } catch (error) {
+          warnings.push(`${path}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+      return { deleted, warnings }
+    },
+  })
+
+  if (!LIVE_CAPABLE) {
+    ctx.logger?.warn(
+      'agent-org: the resolved @deepseek-ai/schemastery has no `.volatile()`, so the room table is not '
+      + 'live-editable. Editing it needs a restart. This usually means an older schemastery copy is being '
+      + 'resolved beside this package; the kernel copy (inside the app payload) is the one to link.',
+    )
+  }
+}
+
+export { apply }

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session role badge",
+    "description": "Shows 「主管 · N 人」 in the conversation title bar, marks the leader on its sidebar session row, and adds the team entry to the subagent footer."
+  }
+}

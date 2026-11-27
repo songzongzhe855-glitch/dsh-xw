@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Screen batch",
+    "description": "One plan, program-executed: the model writes clicks, typing, keys, waits and snapshots once; the plugin runs the whole sequence and returns the key screenshots together, so simple or repetitive screen work costs one call instead of one call per step."
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "name": "dsh-xw-screen",
+  "version": "0.1.0",
+  "description": "screen_batch: one model-authored Computer-Use plan, executed by the program, with the key screenshots collected and returned together in one tool result.",
+  "license": "MIT",
+  "author": "xiwei",
+  "type": "module",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "README.md",
+    "cordis.patch.yml",
+    "icon.svg",
+    "index.js",
+    "lib/screen-plan.js",
+    "locale/en.json",
+    "locale/zh.json",
+    "package.json"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "xiwei",
+    "computer-use",
+    "screen-automation",
+    "batch"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/songzongzhe855-glitch/dsh-xw.git",
+    "directory": "packages/dsh-xw-screen"
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.5",
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

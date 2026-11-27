@@ -1,0 +1,4 @@
+node_modules/
+_screen-plan/
+*.log
+.DS_Store

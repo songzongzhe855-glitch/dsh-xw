@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" role="img" aria-label="Plugin doctor">
+  <rect x="6" y="6" width="52" height="52" rx="14" fill="#EEF4FC" stroke="#B7CFE9" stroke-width="2"/>
+  <rect x="17" y="17" width="26" height="32" rx="6" stroke="#247BBF" stroke-width="3"/>
+  <path d="M25 17v-2.5a4 4 0 0 1 4-4h2a4 4 0 0 1 4 4V17" stroke="#247BBF" stroke-width="3" stroke-linecap="round"/>
+  <path d="M23 30.5l4.5 4.5 8-9" stroke="#247BBF" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M23 40h13" stroke="#247BBF" stroke-width="3" stroke-linecap="round" opacity="0.55"/>
+  <circle cx="47" cy="47" r="8" fill="#E5484D"/>
+  <path d="M43.6 47.1l2.4 2.5 4.4-5" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

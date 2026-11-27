@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "会话插件页",
+    "description": "对话页签「插件」：按官方插件页的样式，只列会改变 agent 能力的插件；每行的开关只隐藏当前会话 agent 的工具，其他会话不变，选择按 sessionId 保存在插件目录旁的 .state.json。"
+  }
+}

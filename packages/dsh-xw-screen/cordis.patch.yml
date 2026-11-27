@@ -1,0 +1,4 @@
+# dsh-xw-screen bundle patch: one Host row, no client half.
+- insert:
+    - id: xw-screen
+      name: dsh-xw-screen

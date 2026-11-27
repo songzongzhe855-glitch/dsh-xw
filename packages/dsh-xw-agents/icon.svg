@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Agent Org">
+  <g fill="none" stroke="#247bbf" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M32 20v8" />
+    <path d="M15 36V28h34v8" />
+    <path d="M15 36v6" />
+    <path d="M32 36v6" />
+    <path d="M49 36v6" />
+  </g>
+  <g fill="#247bbf">
+    <circle cx="32" cy="13" r="8" />
+    <circle cx="15" cy="49" r="6.5" opacity="0.85" />
+    <circle cx="32" cy="49" r="6.5" opacity="0.7" />
+    <circle cx="49" cy="49" r="6.5" opacity="0.55" />
+  </g>
+</svg>
