@@ -12,6 +12,14 @@
 
 当前对话的会话就是组长：它用 `send_task(一级代理, 文本)` 派活，一级代理是真正的会话（左侧栏可点开、可直接插话），用 `report` 主动汇报、组长 `collect_reports` 取回。点左侧栏「曦薇团队」或组长会话行的「团队·N」徽章看三层树，点一行即切换会话、浮框不关。
 
+## 子代理模型白名单（`subagent_policy`）
+
+官方设置只在**新会话创建那一刻**把「允许 Agent 为子智能体选择模型」的决定写进会话；已经开着的会话没有这条记录，派子代理时一选具体模型就会报 `child LLM route "workbuddy/hy4flash-free" is not allowed for this Session`。`subagent_policy` 把同一条决定补写到**当前会话**，立即生效，不用重开会话：
+
+- `subagent_policy { action: "status" }`：本会话有没有白名单、设置里开了没有。
+- `subagent_policy { action: "apply" }`：把「设置 → 子代理 → 模型选择」里授权的模型补写到本会话；也可以直接给 `routes: [{provider, model}, …]` 指定。
+- 插件还会在 `agent/created` 时给缺少记录的新顶层会话自动回填；子代理仍按官方逻辑继承父会话的决定。
+
 ## 边界
 
 关掉本卡核心行（房间与派活）后，`create_room` / `send_task` / `read_reply` / `report` 等工具消失，组长无法再派活；团队浮框仍能显示已有房间。关掉「会话插件开关」只影响对话页签「插件」，其它行与官方插件页不受影响。

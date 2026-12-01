@@ -91,6 +91,11 @@ function readField(config, key) {
   return isLive(value) && typeof value.get === 'function' ? value.get() : value
 }
 
+/** One error message from an unknown catch value. */
+function messageOf(error) {
+  return error instanceof Error ? error.message : String(error)
+}
+
 /**
  * Where resolved room identities persist across process restarts.
  *
@@ -2386,7 +2391,6 @@ function apply(ctx, config) {
 
   assertSchema(PRUNE_PARAMETERS, 'prune_workspaces.parameters')
   assertSchema(PRUNE_OUTPUT, 'prune_workspaces.output')
-
   ctx.tools.register({
     name: 'prune_workspaces',
     description: 'Delete the sidebar Workspace rows for the given exact root paths, for workspaces whose room is '
@@ -2429,6 +2433,203 @@ function apply(ctx, config) {
         }
       }
       return { deleted, warnings }
+    },
+  })
+
+  // ---------------------------------------------------------- subagent policy
+
+  /**
+   * The durable per-Session allowlist the subagent tools check before they let a
+   * model pick an explicit child route.
+   *
+   * The official settings row records this decision only for a Session's first
+   * fresh moment (`agent/created`, `firstLiveSeq === 0`). A Session that was
+   * already running when the setting was turned on — or one resumed from a log
+   * that predates it — never gets the event, so the tool falls back to "only the
+   * parent route" and rejects every explicit child model. `subagent_policy` appends
+   * the missing decision to the calling Session, and the `agent/created` listener
+   * below backfills future top-level Sessions; children still inherit their
+   * parent's decision through the official settings package.
+   */
+
+  /** Read the allowlist already recorded on one Session, or undefined. */
+  function recordedPolicy(session) {
+    const events = typeof session?.snapshotEvents === 'function'
+      ? session.snapshotEvents()
+      : typeof session?.ownEvents === 'function' ? session.ownEvents() : []
+    for (const event of events) {
+      if (event?.type === 'subagent/model-selection-policy') {
+        const routes = event.data?.allowedModels
+        return Array.isArray(routes) ? routes : undefined
+      }
+    }
+    return undefined
+  }
+
+  /** The settings owner's current selection, when the official row is mounted. */
+  function configuredPolicy() {
+    const service = typeof ctx.get === 'function' ? ctx.get('subagentModelSelection') : undefined
+    if (service === undefined || typeof service.current !== 'function') return undefined
+    try {
+      const current = service.current()
+      if (current === null || typeof current !== 'object') return undefined
+      return {
+        enabled: current.enabled === true,
+        allowedModels: Array.isArray(current.allowedModels) ? current.allowedModels : [],
+      }
+    } catch (error) {
+      ctx.logger?.warn?.(`[dsh-xw-agents] subagentModelSelection.current failed: ${messageOf(error)}`)
+      return undefined
+    }
+  }
+
+  /** Validate a caller-supplied route list. */
+  function normalizeRoutes(value) {
+    if (!Array.isArray(value) || value.length === 0) throw new Error('routes 至少需要一条 {provider, model}')
+    const seen = new Set()
+    return value.map((route, index) => {
+      if (route === null || typeof route !== 'object' || Array.isArray(route)) {
+        throw new Error(`routes[${String(index)}] 必须是对象`)
+      }
+      const provider = typeof route.provider === 'string' ? route.provider.trim() : ''
+      const model = typeof route.model === 'string' ? route.model.trim() : ''
+      if (provider === '' || model === '') throw new Error(`routes[${String(index)}] 需要非空 provider 和 model`)
+      const key = `${provider}/${model}`
+      if (seen.has(key)) throw new Error(`routes 重复：${key}`)
+      seen.add(key)
+      return { provider, model }
+    })
+  }
+
+  /** Append the allowlist to a Session that has none; returns the applied routes. */
+  function recordPolicy(session, routes) {
+    if (routes.length === 0) throw new Error('没有可记录的模型路由')
+    const event = session.append('subagent/model-selection-policy', { allowedModels: routes })
+    if (event === undefined) throw new Error('Session 拒绝记录策略事件')
+    return routes
+  }
+
+  /** Backfill future top-level Sessions that start without a decision. */
+  if (typeof ctx.on === 'function') {
+    ctx.on('agent/created', async (payload) => {
+      const agent = payload?.agent
+      const session = agent?.session
+      if (session === undefined || typeof session.append !== 'function') return
+      if (session.header?.origin === 'subagent') return
+      if (recordedPolicy(session) !== undefined) return
+      const configured = configuredPolicy()
+      if (configured === undefined || !configured.enabled || configured.allowedModels.length === 0) return
+      try {
+        recordPolicy(session, configured.allowedModels.map((route) => ({ provider: route.provider, model: route.model })))
+      } catch (error) {
+        ctx.logger?.warn?.(`[dsh-xw-agents] 子代理模型策略回填失败：${messageOf(error)}`)
+      }
+    })
+  }
+
+  const POLICY_PARAMETERS = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      action: {
+        type: 'string',
+        enum: ['status', 'apply'],
+        description: 'status 查看本会话是否已有子代理模型白名单；apply 把设置里的白名单补写到本会话（或使用 routes）。',
+      },
+      routes: {
+        type: 'array',
+        description: '可选：显式路由列表；省略时用「设置 → 子代理 → 模型选择」里已授权的模型。',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['provider', 'model'],
+          properties: {
+            provider: { type: 'string' },
+            model: { type: 'string' },
+          },
+        },
+      },
+    },
+  }
+
+  const POLICY_OUTPUT = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['applied', 'routes', 'enabled', 'message'],
+    properties: {
+      applied: { type: 'boolean', description: '本会话现在是否有可用的子代理模型白名单。' },
+      routes: { type: 'array', items: { type: 'string' }, description: '已记录/已应用的路由 "provider/model"。' },
+      enabled: { type: 'boolean', description: '设置里的「允许 Agent 为子智能体选择模型」是否开启。' },
+      message: { type: 'string' },
+    },
+  }
+
+  assertSchema(POLICY_PARAMETERS, 'subagent_policy.parameters')
+  assertSchema(POLICY_OUTPUT, 'subagent_policy.output')
+
+  ctx.tools.register({
+    name: 'subagent_policy',
+    description: 'Fix or inspect the per-Session subagent model allowlist. The official settings row records this only '
+      + 'when a Session starts; this tool appends the same durable decision to the CURRENT Session so an explicit '
+      + 'child route (e.g. workbuddy/hy4flash-free) stops being rejected with "not allowed for this Session" without '
+      + 'starting a new conversation. `action: "apply"` copies the models enabled under 设置 → 子代理 → 模型选择 '
+      + '(or an explicit routes array); `action: "status"` only reports. It does not change the global setting.',
+    parameters: POLICY_PARAMETERS,
+    output: {
+      schema: POLICY_OUTPUT,
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.message,
+      }],
+    },
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const session = exec?.agent?.session
+      if (session === undefined) throw new Error('subagent_policy 需要在一个 agent 会话里调用')
+      const action = typeof args.action === 'string' ? args.action.trim() : 'status'
+      const configured = configuredPolicy()
+      const enabled = configured?.enabled === true
+      const existing = recordedPolicy(session)
+      if (action === 'status') {
+        const routes = existing ?? []
+        return {
+          applied: existing !== undefined,
+          routes: routes.map((route) => `${route.provider}/${route.model}`),
+          enabled,
+          message: [
+            existing === undefined
+              ? '本会话还没有子代理模型白名单：显式选择子代理模型会被拒绝（只能继承父路由）。'
+              : '本会话已有子代理模型白名单。',
+            `设置里的开关：${enabled ? '已开启' : '未开启'}`
+              + (enabled ? `，授权 ${String(configured.allowedModels.length)} 条路由` : ''),
+            ...(existing === undefined ? ['用 action: "apply" 把设置里的白名单补写到本会话。'] : []),
+          ].join('\n'),
+        }
+      }
+      if (action !== 'apply') throw new Error(`agent-org: unknown action "${action}" (expected "status" or "apply")`)
+      if (existing !== undefined) {
+        return {
+          applied: true,
+          routes: existing.map((route) => `${route.provider}/${route.model}`),
+          enabled,
+          message: `本会话已有子代理模型白名单，未重复写入：\n${existing.map((route) => `- ${route.provider}/${route.model}`).join('\n')}`,
+        }
+      }
+      const routes = args.routes !== undefined
+        ? normalizeRoutes(args.routes)
+        : configured !== undefined && configured.enabled ? configured.allowedModels : []
+      if (routes.length === 0) {
+        throw new Error(enabled
+          ? '设置里没有授权任何模型：先在「设置 → 子代理 → 模型选择」勾选模型，或给 routes 传 {provider, model}。'
+          : '设置里「允许 Agent 为子智能体选择模型」未开启：先打开它，或给 routes 传 {provider, model}。')
+      }
+      recordPolicy(session, routes)
+      return {
+        applied: true,
+        routes: routes.map((route) => `${route.provider}/${route.model}`),
+        enabled,
+        message: `已把子代理模型白名单写入本会话（立即生效，无需新开会话）：\n${routes.map((route) => `- ${route.provider}/${route.model}`).join('\n')}`,
+      }
     },
   })
 
