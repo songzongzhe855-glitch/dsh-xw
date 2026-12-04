@@ -20,6 +20,7 @@
     "index.js",
     "locale/en.json",
     "locale/zh.json",
+    "model-lease.js",
     "package.json",
     "rooms.js"
   ],

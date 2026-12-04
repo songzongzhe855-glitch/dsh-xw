@@ -30,6 +30,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path'
+import { ModelLeaseBusyError, ModelLeaseRegistry } from './model-lease.js'
 import {
   memberDirectory,
   memberSessionId,
@@ -128,6 +129,17 @@ export const Config = z.object({
     'Create one Workspace per room and attach its members. Default OFF: the sidebar workspace navigation '
     + 'does not list sessions created by a plugin, so a group row renders empty and only adds clutter. With it '
     + 'off, room membership is carried by the session title prefix, the room colour mark and list_rooms instead.',
+  ),
+  leaseEnabled: live(z.boolean().default(true)).description(
+    'Serialize explicit subagent dispatches per model-provider KEY: while one leader\'s subagent runs, another '
+    + 'leader dispatching on the same key waits in FIFO order instead of starting a second conversation that would '
+    + 'throw away the first one\'s context cache. The lease is released when the child reaches idle.',
+  ),
+  leaseScope: live(z.string().default('provider')).description(
+    'Lease key granularity: "provider" (one API key serves one provider, default) or "route" (provider/model).',
+  ),
+  leaseWaitTimeoutMs: live(z.number().min(0).default(600000)).description(
+    'How long one waiting leader may queue for a busy model key before the dispatch fails (default 10 minutes).',
   ),
 })
 
@@ -2629,6 +2641,243 @@ function apply(ctx, config) {
         routes: routes.map((route) => `${route.provider}/${route.model}`),
         enabled,
         message: `已把子代理模型白名单写入本会话（立即生效，无需新开会话）：\n${routes.map((route) => `- ${route.provider}/${route.model}`).join('\n')}`,
+      }
+    },
+  })
+
+  // ------------------------------------------------------- model key leases
+
+  /**
+   * One provider API key is a shared resource: two leaders driving the same key
+   * in parallel conversations throw away each other's context cache. The lease
+   * wrapper below makes `subagent` / `subagent_fork` calls queue per key while a
+   * child of the same key is running, and releases when that child reaches idle.
+   *
+   * Lease scope defaults to the provider, because one key serves one provider;
+   * `leaseScope: "route"` narrows it to one provider/model pair.
+   */
+  const LEASE_DEFAULTS = { enabled: true, scope: 'provider', waitTimeoutMs: 600_000 }
+  const leaseConfig = {
+    enabled: readField(config, 'leaseEnabled') !== false,
+    scope: readField(config, 'leaseScope') === 'route' ? 'route' : 'provider',
+    waitTimeoutMs: (() => {
+      const value = Number(readField(config, 'leaseWaitTimeoutMs'))
+      return Number.isFinite(value) && value >= 0 ? value : LEASE_DEFAULTS.waitTimeoutMs
+    })(),
+  }
+  const modelLeases = new ModelLeaseRegistry({
+    scope: leaseConfig.scope,
+    waitTimeoutMs: leaseConfig.waitTimeoutMs,
+  })
+  /** Delegation calls waiting to learn which child they created, per parent session. */
+  const pendingLeases = new Map()
+  /** Child session id -> the lease it owns. */
+  const childLeases = new Map()
+  /** One-shot notes for a leader's next tool result. */
+  const leaseNotes = new Map()
+
+  /** Append a queue note to the leader's next accepted tool result. */
+  function noteLease(owner, text) {
+    const notes = leaseNotes.get(owner) ?? []
+    notes.push(text)
+    leaseNotes.set(owner, notes)
+  }
+
+  /** A model-facing failure result for a queued-out dispatch. */
+  function leaseBusyResult(error) {
+    return {
+      isError: true,
+      error: {
+        message: error.message,
+        info: { name: 'model_lease_busy', code: 'MODEL_LEASE_BUSY', reason: error.message },
+      },
+      content: [{ type: 'text', text: error.message }],
+    }
+  }
+
+  /** The route a delegation call will use: explicit args, else the parent's route. */
+  function delegationRoute(exec) {
+    const args = exec?.arguments ?? {}
+    const provider = typeof args.provider === 'string' ? args.provider.trim() : ''
+    const model = typeof args.model === 'string' ? args.model.trim() : ''
+    if (provider !== '' && model !== '') return { provider, model, explicit: true }
+    if (provider !== '' || model !== '') return undefined
+    const session = exec?.agent?.session
+    const context = typeof session?.requestContext === 'function' ? session.requestContext() : undefined
+    if (context?.provider === undefined || context?.model === undefined) return undefined
+    return { provider: context.provider, model: context.model, explicit: false }
+  }
+
+  /** Take the lease of one child when it reaches idle (the context cache may drop). */
+  function releaseChildLease(childId) {
+    const lease = childLeases.get(childId)
+    if (lease === undefined) return
+    childLeases.delete(childId)
+    modelLeases.release(lease.owner, lease.provider, lease.model)
+  }
+
+  if (leaseConfig.enabled && typeof ctx.on === 'function') {
+    ctx.on('tools/execute', async (exec, next) => {
+      if (exec?.name !== 'subagent' && exec?.name !== 'subagent_fork') return next()
+      const owner = exec?.agent?.id
+      if (typeof owner !== 'string' || owner === '') return next()
+      const route = delegationRoute(exec)
+      if (route === undefined) return next()
+      const startedAt = Date.now()
+      let lease
+      try {
+        lease = await modelLeases.acquire({
+          provider: route.provider,
+          model: route.model,
+          owner,
+          signal: exec.signal,
+        })
+      } catch (error) {
+        if (error instanceof ModelLeaseBusyError) {
+          ctx.logger?.warn?.(`[dsh-xw-agents] 模型排队失败：${error.message}`)
+          return leaseBusyResult(error)
+        }
+        if (error !== null && typeof error === 'object' && error.name === 'AbortError') {
+          return leaseBusyResult(new ModelLeaseBusyError('模型排队已取消。', { key: route.provider }))
+        }
+        throw error
+      }
+      const pending = { owner, provider: route.provider, model: route.model, key: lease.key, bound: false }
+      const queue = pendingLeases.get(owner) ?? []
+      queue.push(pending)
+      pendingLeases.set(owner, queue)
+      const dropPending = () => {
+        const waiting = pendingLeases.get(owner)
+        if (waiting === undefined) return
+        const index = waiting.indexOf(pending)
+        if (index >= 0) waiting.splice(index, 1)
+        if (waiting.length === 0) pendingLeases.delete(owner)
+      }
+      try {
+        const result = await next()
+        const waitedMs = Date.now() - startedAt
+        if (waitedMs >= 500) {
+          noteLease(owner, `[模型排队] ${route.provider} 的密钥正被另一个 leader 使用，等了约 ${String(Math.round(waitedMs / 1000))} 秒后才派发子代理；它空闲后密钥会自动释放。`)
+        }
+        dropPending()
+        if (!pending.bound) modelLeases.release(owner, route.provider, route.model)
+        return result
+      } catch (error) {
+        dropPending()
+        if (!pending.bound) modelLeases.release(owner, route.provider, route.model)
+        throw error
+      }
+    })
+
+    ctx.on('agent/created', (payload) => {
+      const child = payload?.agent
+      const parentId = child?.session?.header?.parentSession
+      if (typeof parentId !== 'string') return
+      const queue = pendingLeases.get(parentId)
+      if (queue === undefined || queue.length === 0) return
+      const pending = queue.shift()
+      if (queue.length === 0) pendingLeases.delete(parentId)
+      if (pending === undefined) return
+      pending.bound = true
+      childLeases.set(child.id, pending)
+    })
+
+    const releaseOnIdle = (payload) => {
+      const id = payload?.agent?.id
+      if (typeof id === 'string') releaseChildLease(id)
+    }
+    ctx.on('agent/status', (payload) => {
+      if (payload?.status === 'idle') releaseOnIdle(payload)
+    })
+    ctx.on('agent/disposed', (payload) => releaseOnIdle(payload))
+
+    ctx.on('tools/post-execute', async (exec, result, next) => {
+      const decision = await next()
+      const owner = exec?.agent?.id
+      if (typeof owner !== 'string') return decision
+      const notes = leaseNotes.get(owner)
+      if (notes === undefined || notes.length === 0) return decision
+      leaseNotes.delete(owner)
+      if (decision?.kind !== 'accept') return decision
+      const base = Array.isArray(decision.content)
+        ? decision.content
+        : Array.isArray(result?.content) ? result.content : undefined
+      if (base === undefined) return decision
+      return { ...decision, content: [...base, { type: 'text', text: `\n${notes.join('\n')}` }] }
+    })
+  }
+
+  const LEASE_PARAMETERS = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      action: {
+        type: 'string',
+        enum: ['status', 'release'],
+        description: 'status 查看当前模型密钥租约与排队；release 释放本会话持有的全部密钥租约（卡死时手动解绑）。',
+      },
+      provider: { type: 'string', description: '可选：只查/只释放这个 provider。' },
+    },
+  }
+  const LEASE_OUTPUT = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['message', 'leases'],
+    properties: {
+      message: { type: 'string' },
+      leases: { type: 'array', items: { type: 'string' }, description: 'One human-readable line per lease.' },
+    },
+  }
+  assertSchema(LEASE_PARAMETERS, 'model_lease.parameters')
+  assertSchema(LEASE_OUTPUT, 'model_lease.output')
+
+  ctx.tools.register({
+    name: 'model_lease',
+    description: 'Inspect or release the per-provider model-key leases. While one leader\'s subagent runs on a provider '
+      + 'key, another leader dispatching on that key queues (FIFO) instead of starting a second conversation on the same '
+      + 'key; the lease returns automatically when the child becomes idle. `release` is the manual unblock for a stuck '
+      + 'holder. Keys are provider-scoped unless the plugin is configured with leaseScope: "route".',
+    parameters: LEASE_PARAMETERS,
+    output: {
+      schema: LEASE_OUTPUT,
+      render: (_args, value) => [{ type: 'text', text: value.message }],
+    },
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const owner = exec?.agent?.id
+      if (typeof owner !== 'string') throw new Error('model_lease 需要在一个 agent 会话里调用')
+      const action = typeof args.action === 'string' ? args.action.trim() : 'status'
+      if (action === 'release') {
+        const released = modelLeases.releaseOwner(owner)
+        for (const [childId, lease] of [...childLeases.entries()]) {
+          if (lease.owner === owner) childLeases.delete(childId)
+        }
+        return {
+          message: released.length === 0
+            ? '本会话没有持有任何模型密钥租约。'
+            : `已释放本会话持有的 ${String(released.length)} 个密钥租约：\n${released.map((key) => `- ${key}`).join('\n')}`,
+          leases: released,
+        }
+      }
+      if (action !== 'status') throw new Error(`agent-org: unknown action "${action}" (expected "status" or "release")`)
+      const provider = typeof args.provider === 'string' ? args.provider.trim() : ''
+      const rows = modelLeases.snapshot().filter((row) => provider === '' || row.provider === provider)
+      const mine = rows.filter((row) => row.holder === owner)
+      const lines = rows.length === 0
+        ? ['当前没有模型密钥被租用。']
+        : rows.map((row) => {
+          const queue = row.queue.length === 0
+            ? ''
+            : `；排队 ${String(row.queue.length)} 人（${row.queue.map((entry) => `${entry.owner} 等 ${String(Math.round(entry.waitingMs / 1000))}s`).join('、')}）`
+          return `- ${row.key}：持有者 ${row.holder}（${row.model}，自 ${new Date(row.since).toLocaleTimeString()}）${queue}`
+        })
+      return {
+        message: [
+          ...lines,
+          `本会话持有 ${String(mine.length)} 个租约。共享粒度：${leaseConfig.scope === 'route' ? 'provider/model' : 'provider 密钥'}。`,
+          ...leaseConfig.enabled ? [] : ['提示：模型密钥租约当前是关闭的（leaseEnabled: false）。'],
+        ].join('\n'),
+        leases: rows.map((row) => `${row.key} <- ${row.holder}`),
       }
     },
   })
