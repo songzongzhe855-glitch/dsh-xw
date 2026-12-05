@@ -16,3 +16,5 @@
       name: dsh-xw-doctor
     - id: xw-usage
       name: dsh-xw-usage
+    - id: xw-screen
+      name: dsh-xw-screen

@@ -54,6 +54,7 @@
     "dsh-xw-team": "0.1.0",
     "dsh-xw-plugins": "0.1.0",
     "dsh-xw-doctor": "0.1.0",
-    "dsh-xw-usage": "0.1.0"
+    "dsh-xw-usage": "0.1.0",
+    "dsh-xw-screen": "0.1.0"
   }
 }
