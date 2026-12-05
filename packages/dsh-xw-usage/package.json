@@ -13,6 +13,8 @@
     "./package.json": "./package.json"
   },
   "files": [
+    "LICENSE",
+    "README.md",
     "icon.svg",
     "index.js",
     "locale/en.json",

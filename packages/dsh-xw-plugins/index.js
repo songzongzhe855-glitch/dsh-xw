@@ -60,7 +60,6 @@ import {
   summarize,
 } from './lib/classify.js'
 import { CuaArbiter, CuaBusyError, cuaToolKind } from './lib/cua-arbiter.js'
-import { imagesOf, normalizePlan, runPlan } from './lib/screen-plan.js'
 
 export const name = 'dsh-xw-plugins'
 
