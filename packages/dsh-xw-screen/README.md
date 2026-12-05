@@ -24,9 +24,26 @@
 
 - 动作：`click` / `double_click` / `right_click` / `type` / `key` / `hotkey` / `scroll` / `wait` / `snapshot` / `focus` / `launch`。
 - 坐标：给 `pid` + `windowId` 时是窗口内坐标；都不给时是屏幕坐标。也可以传上一份快照的 `element_token` 代替坐标。
-- `snapshot` 不传 `pid`/`windowId` 就是整屏截图；每批最多 4 张，随结果一次性返回。
-- 一次最多 40 步；`wait` 最长 15 秒；失败默认停在第一个失败步，`stopOnError: false` 会跑完再汇总。
+- `snapshot` 不传 `pid`/`windowId` 就是整屏截图；每批最多 4 张，默认随结果一次性返回内联图片。
+- 一次最多 40 步；`wait` 最长 15 秒；失败默认停在第一失败步，`stopOnError: false` 会跑完再汇总。
 - 整批执行期间本进程持有桌面租约，其他会话的屏幕批处理会排队，不会互相插队改画面。
+- **新增（0.2.0）**：`saveSnapshots: true` 让截图额外落盘并返回路径/尺寸，连续相同帧自动去重；`maxDimension`（160..2000）限制窗口截图宽度。不传这两个参数时行为与旧版完全一致。
+
+## 截图落盘与压缩（`saveSnapshots: true`）
+
+```json
+{
+  "steps": [{ "action": "snapshot", "label": "保存后", "pid": 1234, "windowId": 5678 }],
+  "saveSnapshots": true,
+  "maxDimension": 1024
+}
+```
+
+- 每张 `snapshot` 会写入插件状态目录：`snapshots/<会话短名>/<批次时间戳>/001-标签.png`；可用环境变量 `DSH_XW_SCREEN_SNAPSHOTS` 重定向根目录（相对插件目录的路径会原样返回，根目录在插件外时返回绝对路径）。
+- 返回值新增 `saved`（真正落盘张数）与 `snapshots[]`：`{ step, label, path, width, height, bytes, duplicateOf? }`。宽高从 PNG 头解析；非 PNG 或读不到头时只报路径与字节数。
+- **连续两帧像素完全相同只保留一张**：后面的帧不再写文件、也不再回内联图，`snapshots[]` 里用 `duplicateOf` 指回被保留的文件并在消息里说明。非连续的相同帧（A A B A 式的 A-B-A）视为不同时刻，不会去重。
+- `maxDimension` 只对窗口截图（给了 `pid`+`windowId`）生效，通过 CUA 的 `max_dimension` 缩放；整屏截图没有该参数，保持原始尺寸。
+- 不传 `saveSnapshots`（默认）时仍然只回内联图、不落盘、不去重，旧调用方不受影响。
 
 ## 安装
 

@@ -16,7 +16,7 @@
  *               skill to the agent. Example: `dsh-context`. Safe to switch on and
  *               off from a list, because no agent capability moves with it.
  * - `targeted`  changes what the agent can do (tools / skills) or exists for one
- *               task. Example: `dsh-screenshot` (three tools), `dsh-xw-agents`
+ *               task. Example: `dsh-screenshot` (three tools), `dsh-agent-org`
  *               (dispatch tools). These are the ones that must be assignable to
  *               a single session, or carried by a leader when it dispatches work.
  *

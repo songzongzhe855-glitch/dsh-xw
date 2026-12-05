@@ -11,7 +11,7 @@
  * Computer-Use tool and resolves to `{ isError, value }`. Image extraction, the
  * attachment store and the desktop lease belong to `index.js`.
  *
- * @module dsh-xw-plugins/lib/screen-plan
+ * @module dsh-xw-screen/lib/screen-plan
  */
 
 /** Every action one step may declare. */
@@ -184,7 +184,7 @@ export function imagesOf(value) {
  *
  * @param steps - normalized steps.
  * @param dispatch - `(toolName, args, signal) => Promise<{isError, value}>`.
- * @param options - `{ signal, sleep, maxSnapshots, stopOnError }`.
+ * @param options - `{ signal, sleep, maxSnapshots, stopOnError, snapshotMaxDimension }`.
  * @returns `{ lines, images, failed }` where images are `{ step, label, data, mediaType }`.
  */
 export async function runPlan(steps, dispatch, options = {}) {
@@ -192,6 +192,11 @@ export async function runPlan(steps, dispatch, options = {}) {
   const maxSnapshots = options.maxSnapshots ?? 4
   const stopOnError = options.stopOnError !== false
   const signal = options.signal
+  // Optional plan-wide snapshot width cap: window captures pass it to the CUA
+  // max_dimension; whole-desktop captures have no resize knob today.
+  const snapshotMaxDimension = typeof options.snapshotMaxDimension === 'number' && Number.isFinite(options.snapshotMaxDimension)
+    ? Math.max(160, Math.min(2000, Math.floor(options.snapshotMaxDimension)))
+    : 900
   const lines = []
   const images = []
   let failed = 0
@@ -218,7 +223,7 @@ export async function runPlan(steps, dispatch, options = {}) {
           ? 'cua_driver_native__get_desktop_state'
           : 'cua_driver_native__get_window_state'
         const args = name.endsWith('get_window_state')
-          ? { pid, window_id: windowId, include_accessibility_tree: false, max_dimension: 900 }
+          ? { pid, window_id: windowId, include_accessibility_tree: false, max_dimension: snapshotMaxDimension }
           : {}
         const result = await dispatch(name, args, signal)
         const found = imagesOf(result?.value)

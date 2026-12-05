@@ -41,8 +41,8 @@
  * @module dsh-xw-plugins
  */
 
-import { access, mkdir, open, readFile, rename, writeFile } from 'node:fs/promises'
-import { dirname, extname, isAbsolute, join } from 'node:path'
+import { access, open, readFile, rename, writeFile } from 'node:fs/promises'
+import { dirname, extname, isAbsolute, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
@@ -59,7 +59,7 @@ import {
   scanToolPrefixes,
   summarize,
 } from './lib/classify.js'
-import { CuaArbiter, CuaBusyError, cuaToolKind } from './lib/cua-arbiter.js'
+import { CuaArbiter, CuaBusyError, cuaLaneOf, cuaToolKind } from './lib/cua-arbiter.js'
 
 export const name = 'dsh-xw-plugins'
 
@@ -91,10 +91,10 @@ const SOURCE_LIMIT = 512 * 1024
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
 
 /**
- * Where drawer overrides and session assignments live.
+ * Where kind overrides and per-session switches live.
  *
  * Beside the module by default; `DSH_PLUGIN_DRAWERS_STATE` redirects it, which
- * the Host smoke test uses so a fixture run can never touch real user state.
+ * a test run uses so it can never touch real user state.
  */
 function stateFile() {
   return process.env.DSH_PLUGIN_DRAWERS_STATE || join(MODULE_DIR, '.state.json')
@@ -1589,7 +1589,26 @@ async function runToolInner(ctx, args, exec) {
     const modeText = state.handoffMode === 'turn'
       ? `排队模式：整轮排队（上一个 agent 的这一轮完全结束后才轮到下一个；卡死上限 ${Math.round(state.turnHardLimitMs / 1000)}s）`
       : `排队模式：碎片错峰（空闲 ${state.idleHandoffMs}ms 交棒；连续占用超过 ${Math.round(state.maxHoldMs / 1000)}s 让出一次）`
-    const rule = `${modeText}。只读工具（get_window_state 等）不排队；控制类 CUA 工具（点击/输入/启动/窗口调整等）串行。`
+    const rule = `${modeText}。只读工具（get_window_state 等）不排队；控制类 CUA 工具按车道串行。`
+    const laneRows = Array.isArray(state.lanes) ? state.lanes : []
+    const laneText = laneRows.length === 0
+      ? '车道：暂无车道活动'
+      : `车道：${laneRows.slice(0, 8).map((row) => {
+        const name = row.kind === 'desktop' ? 'desktop（整屏/无窗口目标，独占）' : row.lane
+        const active = row.active.length === 0
+          ? '空闲'
+          : `占用 ${row.active.map((item) => `${short(item.sessionId)}${item.calls > 1 ? `×${item.calls}` : ''}`).join('+')}`
+        const queue = row.queue.length === 0
+          ? ''
+          : `＋排队 ${row.queue.map((item) => `${short(item.sessionId)}(${String(item.tool).replace('cua_driver_native__', '')})`).join('、')}`
+        return `${name}：${active}${queue}`
+      }).join('；')}${laneRows.length > 8 ? `；…共 ${laneRows.length} 条车道` : ''}`
+    const laneCounters = state.laneCounters === undefined
+      ? ''
+      : `车道累计：租约 ${state.laneCounters.slices} 次、排队 ${state.laneCounters.waits} 次、超时拒绝 ${state.laneCounters.refusals} 次`
+    const laneHandoff = state.lastLaneHandoff === null || state.lastLaneHandoff === undefined
+      ? ''
+      : `；最近车道交棒：${state.lastLaneHandoff.lane}（${short(state.lastLaneHandoff.from)} → ${short(state.lastLaneHandoff.to)}）`
     const handoffs = state.lastHandoff === null
       ? '尚未发生过交棒'
       : `最近一次交棒：${short(state.lastHandoff.from)} → ${short(state.lastHandoff.to)}（${Math.max(0, Math.round((Date.now() - state.lastHandoff.at) / 1000))}s 前）`
@@ -1610,7 +1629,7 @@ async function runToolInner(ctx, args, exec) {
     const probeText = probeValue === undefined
       ? `内部读窗测试：失败（${probe?.error?.message ?? '没有返回 value'}）`
       : `内部读窗测试：成功（${windowsOf(probeValue).length} 个窗口）`
-    return { ok: true, message: `界面操作排队：${holderText}；${queueText}。\n${rule}\n${counters}${ledgers}\n${probeText}` }
+    return { ok: true, message: `界面操作排队：${holderText}；${queueText}。\n${rule}\n${laneText}\n${laneCounters}${laneHandoff}\n${counters}${ledgers}\n${probeText}` }
   }
   if (action === 'session_tools') {
     if (sessionId === undefined) return { ok: false, message: 'session_tools 需要 sessionId（或从调用会话取）' }
@@ -1657,7 +1676,8 @@ function installTool(ctx) {
       description: 'Read installed DSH plugins, their evidence-based classification, and which tools each targeted plugin registers. '
         + 'session_switch turns one targeted plugin off/on for ONE session only (its tools stop being visible to that session agent; other sessions are untouched); '
         + 'session_tools prints what one session agent can currently see; '
-        + 'cua prints the desktop arbiter that serializes Computer-Use calls across agents (who holds the screen, who is queued, each session\'s last snapshot).',
+        + 'cua prints the desktop arbiter: the exclusive desktop (whole-screen) lane, the parallel per-window lanes, '
+        + 'who holds or queues on each lane, and each session\'s last snapshot.',
       parameters: TOOL_PARAMETERS,
       output: {
         schema: TOOL_OUTPUT,
@@ -1767,19 +1787,53 @@ function focusedOf(value) {
   return undefined
 }
 
+/** The window id of a plain `{ pid, window_id }` lane scope. */
+function windowIdOfArgs(args) {
+  if (args === null || typeof args !== 'object') return undefined
+  return typeof args.window_id === 'number' ? args.window_id
+    : typeof args.windowId === 'number' ? args.windowId : undefined
+}
+
+/** One short line for one `[界面恢复]` difference. */
+function describeRestoreDifference(difference) {
+  const title = difference.title ?? `${difference.pid ?? '?'}:${difference.windowId ?? '?'}`
+  if (difference.field === 'missing') return `${title} 已不在`
+  if (difference.field === 'minimized') return `${title} 仍是最小化`
+  if (difference.field === 'bounds') {
+    const expected = difference.expected ?? {}
+    const actual = difference.actual ?? {}
+    const format = (value) => `(${value.x ?? '?'},${value.y ?? '?'} ${value.width ?? '?'}×${value.height ?? '?'})`
+    return `${title} 位置/尺寸 ${format(expected)} → ${format(actual)}`
+  }
+  if (difference.field === 'zOrder') return '窗口叠放顺序与回滚点不同'
+  return `${title} ${difference.field}`
+}
+
+/** Up to three readable restore differences, or a count. */
+function describeRestoreDifferences(differences) {
+  const shown = differences.slice(0, 3).map(describeRestoreDifference)
+  const rest = differences.length - shown.length
+  return rest > 0 ? `${shown.join('；')} 等 ${String(differences.length)} 处` : shown.join('；')
+}
+
 /**
- * Serialize Computer-Use calls across agents: one desktop, one holder.
+ * Serialize Computer-Use calls across agents: one desktop, several lanes.
  *
  * `tools/execute` is the documented around-dispatch waterfall, so waiting here
  * delays dispatch without changing which tool runs. Read-only CUA tools pass
- * through untouched; control tools acquire the arbiter's lease.
+ * through untouched; control tools acquire a lane:
  *
- * Handoff is turn-scoped by default (`handoffMode: 'turn'`): the next agent
- * starts only after the holder's turn ends (`agent/status` idle). A layout
- * rollback runs when a session gets the desktop back after another session
- * used it: the window list is read, the session's saved frames are reapplied,
- * its saved foreground window is raised, and the agent's next CUA result gets
- * a `[界面操作排队]` note describing what changed.
+ *   - a call that names `pid` + `window_id` runs in that window's lane
+ *     (`win:<pid>:<windowId>`), so two agents on two windows work in parallel;
+ *   - everything else (`launch_app`, focus, `browser_*`, screen-coordinate
+ *     clicks, whole-desktop operations) runs in the exclusive `desktop` lane.
+ *
+ * A lane is granted per CALL. On a handoff the returning session gets a
+ * window-level rollback: its saved frames are reapplied, its saved stacking
+ * order is raised, the saved foreground window comes forward, and the window
+ * list is read once more so the `[界面恢复]` note can state what actually
+ * matched. A window-lane handoff restores only that window, so parallel lanes
+ * do not trample each other's desks.
  * @param ctx - Host plugin context.
  */
 function installCuaArbiter(ctx) {
@@ -1794,15 +1848,31 @@ function installCuaArbiter(ctx) {
     cuaArbiter.rememberLayout(sessionId, windowsOf(value), focusedOf(value))
   }
 
-  /** Re-apply the session's saved window frames and foreground window. */
-  async function restoreLayout(agent, sessionId, signal) {
+  /**
+   * Re-apply the session's saved layout and report what really came back.
+   *
+   * v2 rollback: window frames + saved stacking order (bring_to_front in
+   * ascending z order) + saved foreground window, then a fresh `list_windows`
+   * and a pure comparison. Closed windows are only reported. A window the
+   * rollback point saw as minimized is reported as unrestorable because the
+   * CUA surface has no minimize/restore verb.
+   * @param agent - calling agent (the internal dispatches run in its scope).
+   * @param sessionId - session whose layout is restored.
+   * @param signal - cancellation.
+   * @param scope - optional `{ pid, windowId }` for a window-lane handoff.
+   */
+  async function restoreLayout(agent, sessionId, signal, scope) {
+    const scoped = scope !== undefined && scope !== null
+      && typeof scope.pid === 'number' && typeof scope.windowId === 'number'
+    const options = scoped ? { window: { pid: scope.pid, windowId: scope.windowId } } : {}
     const current = await dispatchInternalCua(ctx, agent, 'cua_driver_native__list_windows', {}, signal)
     const currentValue = toolResultValue(current)
     if (currentValue === undefined) return
-    const plan = cuaArbiter.planLayoutRestore(sessionId, windowsOf(currentValue))
-    let restored = 0
-    let failed = 0
+    const plan = cuaArbiter.planLayoutRestore(sessionId, windowsOf(currentValue), options)
+    let framed = 0
+    let frameFailed = 0
     for (const frame of plan.frames) {
+      if (frame.bounds === undefined) continue
       const result = await dispatchInternalCua(ctx, agent, 'cua_driver_native__set_window_frame', {
         pid: frame.pid,
         window_id: frame.windowId,
@@ -1811,19 +1881,54 @@ function installCuaArbiter(ctx) {
         width: frame.bounds.width,
         height: frame.bounds.height,
       }, signal)
-      if (toolResultValue(result) === undefined) failed += 1
-      else restored += 1
+      if (toolResultValue(result) === undefined) frameFailed += 1
+      else framed += 1
     }
-    if (plan.focus !== null) {
+    // Ascending stacking order: raising the lowest saved window first leaves the
+    // highest saved window frontmost, then the saved focus comes forward last.
+    let raised = 0
+    for (const target of plan.raise) {
+      const result = await dispatchInternalCua(ctx, agent, 'cua_driver_native__bring_to_front', {
+        pid: target.pid,
+        window_id: target.windowId,
+      }, signal)
+      if (toolResultValue(result) !== undefined) raised += 1
+    }
+    if (plan.focus !== null && plan.focus.pid !== undefined) {
       await dispatchInternalCua(ctx, agent, 'cua_driver_native__bring_to_front', {
         pid: plan.focus.pid,
         window_id: plan.focus.windowId,
       }, signal)
     }
-    const parts = [`[界面恢复] 已按你开工前的窗口布局恢复 ${restored} 个窗口`]
-    if (failed > 0) parts.push(`（${failed} 个失败）`)
+    // Re-read once so the note reports measured reality, not the request.
+    const after = await dispatchInternalCua(ctx, agent, 'cua_driver_native__list_windows', {}, signal)
+    const afterValue = toolResultValue(after)
+    const verify = afterValue === undefined
+      ? undefined
+      : cuaArbiter.verifyLayoutRestore(sessionId, windowsOf(afterValue), focusedOf(afterValue), options)
+    const parts = [`[界面恢复]${scoped ? `（窗口车道 ${scope.pid}:${scope.windowId}）` : ''} 按你开工前的布局恢复：`]
+    parts.push(`窗口位置 ${framed}/${plan.frames.length}`)
+    if (frameFailed > 0) parts.push(`（${frameFailed} 个设置失败）`)
+    if (plan.raise.length > 0) parts.push(`；按 z 序抬高 ${raised}/${plan.raise.length}`)
+    if (verify === undefined) {
+      parts.push('；恢复后读不到窗口列表，无法核对')
+    } else if (verify.differences.length === 0) {
+      parts.push('；恢复后核对一致')
+    } else {
+      parts.push(`；恢复后核对有 ${verify.differences.length} 处差异：${describeRestoreDifferences(verify.differences)}`)
+    }
+    if (verify !== undefined) {
+      parts.push(verify.focusOk === true ? '；焦点已恢复' : verify.focusOk === false ? '；焦点未恢复' : '；焦点未核对')
+      if (verify.zOrderOk === true) parts.push('，叠放顺序一致')
+      else if (verify.zOrderOk === false) parts.push('，叠放顺序有差异')
+      else parts.push('，叠放顺序未核对')
+    }
     if (plan.missing.length > 0) {
       parts.push(`；${plan.missing.length} 个窗口已不在（不会替你关闭或重开应用）：${plan.missing.slice(0, 3).join('、')}`)
+    }
+    if (plan.unrestorable.length > 0) {
+      parts.push(`；${plan.unrestorable.length} 个窗口在回滚点里是最小化的，CUA 没有最小化/还原接口，只记录不恢复：`
+        + plan.unrestorable.slice(0, 3).map((window) => window.title ?? `${window.pid}:${window.windowId}`).join('、'))
     }
     parts.push('。')
     cuaArbiter.appendResume(sessionId, parts.join(''))
@@ -1842,9 +1947,12 @@ function installCuaArbiter(ctx) {
       cuaArbiter.observed(sessionId, exec.name, exec.arguments, result)
       return result
     }
+    // Which serialization domain this call belongs to. A named window gets its
+    // own lane; everything else shares the exclusive desktop lane.
+    const laneContext = cuaLaneOf(exec.name, exec.arguments)
     let granted
     try {
-      granted = await cuaArbiter.begin(sessionId, exec.name, exec.signal)
+      granted = await cuaArbiter.begin(sessionId, exec.name, exec.signal, laneContext)
     } catch (error) {
       if (error instanceof CuaBusyError) {
         ctx.logger?.warn?.(`[dsh-xw-plugins] 界面操作被排队拒绝：${error.message}`)
@@ -1856,10 +1964,14 @@ function installCuaArbiter(ctx) {
       throw error
     }
     try {
-      // Roll the desktop back to this session's own pre-work layout when the lease
-      // came back from another agent; otherwise remember the layout it starts from.
+      // Roll this session's layout back when the lane came back from another
+      // agent; otherwise remember the layout it starts from. A window-lane
+      // handoff restores only that window.
       try {
-        if (granted.switched && cuaArbiter.hasLayout(sessionId)) await restoreLayout(exec.agent, sessionId, exec.signal)
+        const scope = laneContext.kind === 'window'
+          ? { pid: laneContext.pid, windowId: laneContext.windowId }
+          : undefined
+        if (granted.switched && cuaArbiter.hasLayout(sessionId)) await restoreLayout(exec.agent, sessionId, exec.signal, scope)
         else if (!cuaArbiter.hasLayout(sessionId)) await captureLayout(exec.agent, sessionId, exec.signal)
       } catch (error) {
         ctx.logger?.warn?.(`[dsh-xw-plugins] 界面布局保存/恢复失败：${messageOf(error)}`)
@@ -1871,7 +1983,7 @@ function installCuaArbiter(ctx) {
       cuaArbiter.observedFailure(sessionId, exec.name, exec.arguments)
       throw error
     } finally {
-      cuaArbiter.finish(sessionId)
+      cuaArbiter.finish(sessionId, laneContext)
     }
   })
   if (typeof offExecute === 'function') disposers.push(offExecute)
@@ -1961,7 +2073,9 @@ export function apply(ctx) {
       ctx.logger?.warn?.(`[dsh-xw-plugins] 路由挂载失败：${messageOf(error)}`)
     }
   })
-  ctx.inject(['tools'], (scope) => installTool(scope))
+  ctx.inject(['tools'], (scope) => {
+    installTool(scope)
+  })
   try {
     trackSessionToolVisibility(ctx)
   } catch (error) {

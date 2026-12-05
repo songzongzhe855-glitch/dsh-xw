@@ -1,6 +1,6 @@
 {
   "name": "dsh-xw-fleet",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Floating team panel for a Xiwei room: lead -> first-level agents -> their subagents, one click to open any member session, with each row showing its agent mode.",
   "license": "MIT",
   "author": "xiwei",

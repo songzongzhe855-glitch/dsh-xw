@@ -69,6 +69,68 @@ export function cuaToolKind(name) {
   return READ_ONLY_TOOLS.has(short) ? 'read' : 'control'
 }
 
+/**
+ * Control tools whose target is a specific window when the call names both
+ * `pid` and a window id. Those calls get their own `win:<pid>:<windowId>` lane,
+ * so two agents working on two windows do not have to wait for each other.
+ *
+ * Everything else — `launch_app`, `bring_to_front` (focus), the
+ * `browser_*` family, a click that only has screen coordinates, whole-desktop
+ * capture — cannot be pinned to one window and therefore uses the exclusive
+ * `desktop` lane. Guessing a window there would let two really-global actions
+ * run at once.
+ */
+const WINDOW_TARGETED_TOOLS = new Set([
+  'click',
+  'double_click',
+  'right_click',
+  'type_text',
+  'press_key',
+  'hotkey',
+  'scroll',
+  'drag',
+  'set_window_frame',
+  'get_window_state',
+  'zoom',
+])
+
+/** A finite number from one argument field, or undefined. */
+function numberField(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+/** The window id an argument object names, accepting both spellings. */
+function windowIdOf(args) {
+  if (args === null || typeof args !== 'object') return undefined
+  return numberField(args.windowId) ?? numberField(args.window_id)
+}
+
+/** The lane key for one concrete window. */
+export function windowLaneKey(pid, windowId) {
+  return `win:${String(pid)}:${String(windowId)}`
+}
+
+/**
+ * Decide which lane one Computer-Use call belongs to.
+ *
+ * A lane is a serialization domain, not a permission: calls in different
+ * window lanes may run concurrently, the `desktop` lane excludes every other
+ * lane, and calls that cannot name one window use `desktop`.
+ *
+ * @param name - the CUA tool name.
+ * @param args - the call arguments (pid / windowId / window_id).
+ * @returns `{ lane, kind, pid?, windowId? }`; `kind` is `desktop` or `window`.
+ */
+export function cuaLaneOf(name, args) {
+  const short = typeof name === 'string' && name.startsWith(CUA_PREFIX) ? name.slice(CUA_PREFIX.length) : ''
+  const pid = numberField(args?.pid)
+  const windowId = windowIdOf(args)
+  if (short !== '' && WINDOW_TARGETED_TOOLS.has(short) && pid !== undefined && windowId !== undefined) {
+    return { lane: windowLaneKey(pid, windowId), kind: 'window', pid, windowId }
+  }
+  return { lane: 'desktop', kind: 'desktop' }
+}
+
 /** A refusal the model can read: the desktop stayed busy past the wait budget. */
 export class CuaBusyError extends Error {
   /**
@@ -186,6 +248,20 @@ export class CuaArbiter {
     this.slices = 0
     this.waits = 0
     this.refusals = 0
+    /**
+     * Lane plane (the current model): one map entry per serialization domain.
+     * `desktop` is exclusive against every other lane; `win:<pid>:<windowId>`
+     * lanes run in parallel with each other. Lanes are granted per CALL, so a
+     * single slow action never reserves the whole desktop for a whole turn.
+     */
+    this.lanes = new Map()
+    this.laneSeq = 0
+    /** Acquisition order per session, so a context-less finish can release the right lane. */
+    this.acquisitions = new Map()
+    this.laneSlices = 0
+    this.laneWaits = 0
+    this.laneRefusals = 0
+    this.lastLaneHandoff = null
   }
 
   /** The ledger entry for one session, created on first use. */
@@ -209,20 +285,26 @@ export class CuaArbiter {
    * @param sessionId - calling agent's session id.
    * @param toolName - the CUA tool name (for the status surface and notes).
    * @param signal - the call's abort signal.
+   * @param context - optional lane context (`cuaLaneOf(name, args)` or
+   *   `{ lane: 'desktop' }`). Omitted keeps the legacy whole-desktop lease so
+   *   existing callers keep their exact behaviour.
    * @returns `{ waitedMs, switched }` once granted. `switched` is true when the
    * lease came back from another session, i.e. its resume note may exist and
    * its layout may need restoring.
    * @throws {CuaBusyError} when the wait budget or the caller's signal ends it.
    */
-  async begin(sessionId, toolName, signal) {
+  async begin(sessionId, toolName, signal, context) {
     const startedAt = this.now()
+    if (context !== undefined && context !== null) {
+      return this.beginLane(sessionId, toolName, signal, context)
+    }
     if (this.holder === sessionId) {
       if (this.holderActive === 0) this.cancelHandoff()
       this.holderActive += 1
       if (this.handoffMode === 'burst' && this.sliceExpired()) this.yieldPending = true
       return { waitedMs: 0, switched: false }
     }
-    if (this.holder === null && this.queue.length === 0) {
+    if (this.holder === null && this.queue.length === 0 && this.lanesIdle()) {
       const switched = this.grant(sessionId, startedAt)
       this.holderActive = 1
       return { waitedMs: 0, switched }
@@ -398,8 +480,12 @@ export class CuaArbiter {
    *
    * The stored layout is the rollback TARGET: the desktop as this agent found it
    * before it began working. Later changes by other agents do not overwrite it.
+   * A v2 rollback point also records each window's stacking position
+   * (`z_index`, higher = closer to the front) and whether it was minimized, so
+   * a restore can recreate the stack and report what it cannot recreate.
    * @param sessionId - owning session.
-   * @param windows - window rows (`pid`, `window_id`/`id`, `title`, `bounds`/`x`…).
+   * @param windows - window rows (`pid`, `window_id`/`id`, `title`, `bounds`/`x`…,
+   *   optional `z_index`, `minimized`).
    * @param focused - the focused window id, when the source reports it.
    */
   rememberLayout(sessionId, windows, focused) {
@@ -407,6 +493,7 @@ export class CuaArbiter {
     if (record.layout !== undefined) return
     const rows = Array.isArray(windows) ? windows : []
     record.layout = {
+      version: 2,
       at: this.now(),
       windows: rows.slice(0, 24).map((row) => {
         const item = row !== null && typeof row === 'object' ? row : {}
@@ -421,6 +508,9 @@ export class CuaArbiter {
             && typeof bounds.x === 'number' && typeof bounds.y === 'number'
             ? { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }
             : undefined,
+          zIndex: typeof item.z_index === 'number' ? item.z_index
+            : typeof item.zIndex === 'number' ? item.zIndex : null,
+          minimized: item.minimized === true,
         }
       }),
       focused: typeof focused === 'number' ? focused : null,
@@ -432,52 +522,241 @@ export class CuaArbiter {
     return this.entry(sessionId).layout !== undefined
   }
 
-  /**
-   * Plan a window-level rollback against the CURRENT window list.
-   *
-   * Only windows that still exist are restored (frame + foreground); a window
-   * that disappeared is reported, never relaunched or killed — closing or
-   * reopening somebody's app is not a safe generic operation.
-   * @param sessionId - session whose saved layout is the target.
-   * @param currentWindows - windows reported by `list_windows` right now.
-   * @returns frames to apply, the window to bring to front, and what is missing.
-   */
-  planLayoutRestore(sessionId, currentWindows) {
-    const layout = this.entry(sessionId).layout
-    if (layout === undefined) return { frames: [], focus: null, missing: [] }
-    const current = Array.isArray(currentWindows) ? currentWindows : []
-    const present = new Set()
-    for (const row of current) {
+  /** Index one window list by `${pid}:${windowId}` with the restore-relevant fields. */
+  static indexWindows(windows) {
+    const rows = new Map()
+    for (const row of Array.isArray(windows) ? windows : []) {
       const item = row !== null && typeof row === 'object' ? row : {}
       const windowId = typeof item.window_id === 'number' ? item.window_id : typeof item.id === 'number' ? item.id : undefined
       const pid = typeof item.pid === 'number' ? item.pid : undefined
-      if (windowId !== undefined && pid !== undefined) present.add(`${pid}:${windowId}`)
+      if (windowId === undefined || pid === undefined) continue
+      const bounds = item.bounds !== null && typeof item.bounds === 'object'
+        ? item.bounds
+        : { x: item.x, y: item.y, width: item.width, height: item.height }
+      rows.set(`${pid}:${windowId}`, {
+        pid,
+        windowId,
+        title: typeof item.title === 'string' ? item.title : undefined,
+        bounds: typeof bounds.width === 'number' && typeof bounds.height === 'number'
+          && typeof bounds.x === 'number' && typeof bounds.y === 'number'
+          ? { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }
+          : undefined,
+        zIndex: typeof item.z_index === 'number' ? item.z_index
+          : typeof item.zIndex === 'number' ? item.zIndex : null,
+        minimized: item.minimized === true,
+      })
     }
+    return rows
+  }
+
+  /** Apply the optional one-window scope of a lane restore to a saved window row. */
+  static inScope(window, options) {
+    const scope = options?.window
+    if (scope === null || scope === undefined) return true
+    const pid = typeof scope.pid === 'number' ? scope.pid : undefined
+    const windowId = typeof scope.windowId === 'number' ? scope.windowId
+      : typeof scope.window_id === 'number' ? scope.window_id : undefined
+    if (pid === undefined || windowId === undefined) return true
+    return window.pid === pid && window.windowId === windowId
+  }
+
+  /**
+   * Plan a window-level rollback against the CURRENT window list.
+   *
+   * Only windows that still exist are touched (frame, stacking order, and
+   * foreground); a window that disappeared is reported, never relaunched or
+   * killed — closing or reopening somebody's app is not a safe generic
+   * operation. A window the rollback point recorded as minimized is reported
+   * as unrestorable: the CUA surface has no minimize/restore verb, so forcing a
+   * frame on it would pop it up instead of restoring the saved state.
+   * @param sessionId - session whose saved layout is the target.
+   * @param currentWindows - windows reported by `list_windows` right now.
+   * @param options - `{ window?: { pid, windowId } }` limits the restore to one
+   *   window (the scope of a window lane); omitted restores the whole desktop.
+   * @returns frames to apply, the stacking order to raise, the foreground
+   *   window, what is missing, and what cannot be restored.
+   */
+  planLayoutRestore(sessionId, currentWindows, options = {}) {
+    const layout = this.entry(sessionId).layout
+    if (layout === undefined) {
+      return { frames: [], raise: [], focus: null, missing: [], unrestorable: [], windowCount: 0, restoredCount: 0 }
+    }
+    const present = CuaArbiter.indexWindows(currentWindows)
     const frames = []
     const missing = []
-    for (const window of layout.windows) {
-      if (window.windowId === undefined || window.pid === undefined) continue
-      if (!present.has(`${window.pid}:${window.windowId}`)) {
-        missing.push(window.title ?? `${window.pid}:${window.windowId}`)
+    const unrestorable = []
+    const targets = layout.windows.filter((window) => window.windowId !== undefined
+      && window.pid !== undefined
+      && CuaArbiter.inScope(window, options))
+    for (const window of targets) {
+      const key = `${window.pid}:${window.windowId}`
+      if (!present.has(key)) {
+        missing.push(window.title ?? key)
         continue
       }
-      if (window.bounds !== undefined) {
-        frames.push({
-          pid: window.pid,
-          windowId: window.windowId,
-          bounds: window.bounds,
-          title: window.title,
-        })
+      if (window.minimized === true) {
+        unrestorable.push({ pid: window.pid, windowId: window.windowId, title: window.title, reason: 'minimized' })
+        continue
       }
+      frames.push({
+        pid: window.pid,
+        windowId: window.windowId,
+        bounds: window.bounds,
+        title: window.title,
+        zIndex: window.zIndex,
+      })
     }
+    // Ascending stacking order: raising the lowest first leaves the highest
+    // saved window frontmost. Unknown z-order windows are raised first because
+    // only the known part of the order can be reproduced.
+    const raise = [...frames].sort((left, right) => {
+      if (left.zIndex === null && right.zIndex === null) return 0
+      if (left.zIndex === null) return -1
+      if (right.zIndex === null) return 1
+      return left.zIndex - right.zIndex
+    }).map((frame) => ({ pid: frame.pid, windowId: frame.windowId, title: frame.title }))
     const focus = layout.focused === null
       ? null
       : frames.find((frame) => frame.windowId === layout.focused) ?? null
-    return { frames, focus, missing }
+    return {
+      frames,
+      raise,
+      focus,
+      missing,
+      unrestorable,
+      windowCount: targets.length,
+      restoredCount: frames.length,
+    }
   }
 
-  /** Release one call; the last call of a holder decides the next handoff. */
-  finish(sessionId) {
+  /**
+   * Compare a rollback target with the desktop as it is AFTER the restore ran.
+   *
+   * Pure counterpart of `planLayoutRestore`: the Host applies the frames and
+   * stacking order, reads the window list once more, and passes it here so the
+   * `[界面恢复]` note can state what really came back instead of claiming
+   * success.
+   * @param sessionId - session whose layout is the target.
+   * @param currentWindows - window list read after the restore.
+   * @param focused - the focused window id reported with that list, when known.
+   * @param options - `{ window?, tolerancePx? }`.
+   * @returns `{ checked, matched, differences, focusOk, zOrderOk, unrestorable }`;
+   *   `focusOk` / `zOrderOk` are null when the answer cannot be known.
+   */
+  verifyLayoutRestore(sessionId, currentWindows, focused, options = {}) {
+    const layout = this.entry(sessionId).layout
+    if (layout === undefined) {
+      return { checked: [], matched: [], differences: [], focusOk: null, zOrderOk: null, unrestorable: [] }
+    }
+    const tolerance = typeof options.tolerancePx === 'number' ? Math.max(0, options.tolerancePx) : 2
+    const present = CuaArbiter.indexWindows(currentWindows)
+    const targets = layout.windows.filter((window) => window.windowId !== undefined
+      && window.pid !== undefined
+      && CuaArbiter.inScope(window, options))
+    const checked = []
+    const matched = []
+    const differences = []
+    const unrestorable = []
+    for (const window of targets) {
+      const key = `${window.pid}:${window.windowId}`
+      // A window the rollback point saw as minimized cannot be verified: CUA has
+      // no minimize/restore verb, so the Host only reports it.
+      if (window.minimized === true) {
+        unrestorable.push({ pid: window.pid, windowId: window.windowId, title: window.title, reason: 'minimized' })
+        continue
+      }
+      const now = present.get(key)
+      if (now === undefined) {
+        differences.push({ pid: window.pid, windowId: window.windowId, title: window.title, field: 'missing', expected: '存在', actual: '已不在' })
+        continue
+      }
+      checked.push(key)
+      let ok = true
+      if (window.bounds !== undefined) {
+        if (now.bounds === undefined) {
+          differences.push({ pid: window.pid, windowId: window.windowId, title: window.title, field: 'bounds', expected: window.bounds, actual: null })
+          ok = false
+        } else if (Math.abs(window.bounds.x - now.bounds.x) > tolerance
+          || Math.abs(window.bounds.y - now.bounds.y) > tolerance
+          || Math.abs(window.bounds.width - now.bounds.width) > tolerance
+          || Math.abs(window.bounds.height - now.bounds.height) > tolerance) {
+          differences.push({
+            pid: window.pid,
+            windowId: window.windowId,
+            title: window.title,
+            field: 'bounds',
+            expected: window.bounds,
+            actual: now.bounds,
+          })
+          ok = false
+        }
+      }
+      if (now.minimized === true) {
+        differences.push({ pid: window.pid, windowId: window.windowId, title: window.title, field: 'minimized', expected: false, actual: true })
+        ok = false
+      }
+      if (ok) matched.push(key)
+    }
+    const expectedFocus = layout.focused
+    const focusOk = expectedFocus === null
+      ? null
+      : typeof focused === 'number' ? focused === expectedFocus : null
+    // Stacking order can only be compared where both sides report z_index.
+    const zPairs = []
+    for (const window of targets) {
+      if (window.minimized === true) continue
+      const now = present.get(`${window.pid}:${window.windowId}`)
+      if (now === undefined || window.zIndex === null || now.zIndex === null) continue
+      zPairs.push({ key: `${window.pid}:${window.windowId}`, saved: window.zIndex, current: now.zIndex })
+    }
+    let zOrderOk = null
+    if (zPairs.length >= 2) {
+      const savedOrder = zPairs.slice().sort((left, right) => left.saved - right.saved).map((pair) => pair.key).join('|')
+      const currentOrder = zPairs.slice().sort((left, right) => left.current - right.current).map((pair) => pair.key).join('|')
+      zOrderOk = savedOrder === currentOrder
+      if (!zOrderOk) {
+        differences.push({ field: 'zOrder', expected: savedOrder, actual: currentOrder })
+      }
+    }
+    return { checked, matched, differences, focusOk, zOrderOk, unrestorable }
+  }
+
+  /**
+   * Release one call.
+   *
+   * Legacy callers (no lane context) keep the old whole-desktop behaviour. A
+   * lane caller passes the same context it used for `begin`; a context-less
+   * call after a lane grant releases the most recent lane acquisition, which
+   * keeps older tests and integrations working.
+   * @param sessionId - the releasing session.
+   * @param context - optional lane context, as passed to `begin`.
+   */
+  finish(sessionId, context) {
+    const laneKey = context === undefined || context === null
+      ? undefined
+      : this.resolveLaneContext(context).key
+    if (laneKey === undefined && this.holder === sessionId) {
+      this.finishLegacy(sessionId)
+      this.scheduleLanes()
+      return
+    }
+    if (laneKey !== undefined) {
+      this.finishLane(sessionId, laneKey)
+      return
+    }
+    const acquisition = this.popAcquisition(sessionId)
+    if (acquisition !== undefined) {
+      this.finishLane(sessionId, acquisition)
+      return
+    }
+    if (this.holder === sessionId) {
+      this.finishLegacy(sessionId)
+      this.scheduleLanes()
+    }
+  }
+
+  /** The legacy whole-desktop release path, unchanged for callers without lanes. */
+  finishLegacy(sessionId) {
     if (this.holder !== sessionId) return
     this.holderActive = Math.max(0, this.holderActive - 1)
     if (this.holderActive > 0) return
@@ -503,6 +782,374 @@ export class CuaArbiter {
     this.scheduleTurnLimit()
   }
 
+  // --------------------------------------------------------------- lanes
+
+  /**
+   * Turn a caller context into one lane identity.
+   *
+   * Accepted shapes: the object from `cuaLaneOf` (`{ lane, pid, windowId }`),
+   * a raw `{ pid, window_id }`, or `{ lane: 'desktop' }`.
+   * @param context - caller-provided lane context.
+   * @returns `{ key, kind, pid, windowId }`.
+   */
+  resolveLaneContext(context) {
+    const raw = context !== null && typeof context === 'object' ? context : {}
+    if (typeof raw.lane === 'string' && raw.lane.startsWith('win:')) {
+      const parts = raw.lane.slice(4).split(':')
+      const pid = numberField(raw.pid) ?? Number(parts[0])
+      const windowId = windowIdOf(raw) ?? Number(parts[1])
+      const numericPid = numberField(pid)
+      const numericWindow = numberField(windowId)
+      if (numericPid !== undefined && numericWindow !== undefined) {
+        return { key: windowLaneKey(numericPid, numericWindow), kind: 'window', pid: numericPid, windowId: numericWindow }
+      }
+      return { key: 'desktop', kind: 'desktop' }
+    }
+    if (raw.lane === 'desktop') return { key: 'desktop', kind: 'desktop' }
+    const pid = numberField(raw.pid)
+    const windowId = windowIdOf(raw)
+    if (pid !== undefined && windowId !== undefined) {
+      return { key: windowLaneKey(pid, windowId), kind: 'window', pid, windowId }
+    }
+    return { key: 'desktop', kind: 'desktop' }
+  }
+
+  /** The mutable record of one lane, created on first use. */
+  laneEntry(key, meta = {}) {
+    let lane = this.lanes.get(key)
+    if (lane === undefined) {
+      lane = {
+        key,
+        kind: key === 'desktop' ? 'desktop' : 'window',
+        pid: meta.pid,
+        windowId: meta.windowId,
+        seq: ++this.laneSeq,
+        /** sessionId -> in-flight call count. */
+        active: new Map(),
+        /** Rows waiting for this lane, FIFO; calls from one session share a row. */
+        queue: [],
+        lastSession: null,
+        lastActiveAt: 0,
+      }
+      this.lanes.set(key, lane)
+    } else {
+      if (lane.pid === undefined && meta.pid !== undefined) lane.pid = meta.pid
+      if (lane.windowId === undefined && meta.windowId !== undefined) lane.windowId = meta.windowId
+    }
+    return lane
+  }
+
+  /** Remember which lane one call acquired, for a context-less finish. */
+  recordAcquisition(sessionId, laneKey) {
+    let list = this.acquisitions.get(sessionId)
+    if (list === undefined) {
+      list = []
+      this.acquisitions.set(sessionId, list)
+    }
+    list.push(laneKey)
+  }
+
+  /** Forget the most recent acquisition of one session (or one exact lane). */
+  consumeAcquisition(sessionId, laneKey) {
+    const list = this.acquisitions.get(sessionId)
+    if (list === undefined) return
+    const index = laneKey === undefined ? list.length - 1 : list.lastIndexOf(laneKey)
+    if (index >= 0) list.splice(index, 1)
+    if (list.length === 0) this.acquisitions.delete(sessionId)
+  }
+
+  /** Remove the most recent acquisition and return its lane key. */
+  popAcquisition(sessionId) {
+    const list = this.acquisitions.get(sessionId)
+    if (list === undefined || list.length === 0) return undefined
+    const key = list.pop()
+    if (list.length === 0) this.acquisitions.delete(sessionId)
+    return key
+  }
+
+  /** In-flight calls across every lane. */
+  laneActiveTotal() {
+    let total = 0
+    for (const lane of this.lanes.values()) total += lane.active.size
+    return total
+  }
+
+  /** In-flight calls in window lanes only (the desktop lane excludes those). */
+  windowActiveTotal() {
+    let total = 0
+    for (const lane of this.lanes.values()) {
+      if (lane.kind === 'window') total += lane.active.size
+    }
+    return total
+  }
+
+  /** Whether any lane holds or waits for work. */
+  lanesBusy() {
+    for (const lane of this.lanes.values()) {
+      if (lane.active.size > 0 || lane.queue.length > 0) return true
+    }
+    return false
+  }
+
+  /** Whether every lane is completely idle (legacy grants require this). */
+  lanesIdle() {
+    return !this.lanesBusy()
+  }
+
+  /** Whether the legacy whole-desktop plane currently holds or waits for work. */
+  legacyBusy() {
+    return this.holder !== null || this.queue.length > 0
+  }
+
+  /**
+   * Whether one call could start in this lane right now.
+   *
+   * Window lanes are parallel with each other but never with the desktop lane.
+   * A queued desktop call blocks NEW window grants so a window lane cannot
+   * keep the desktop lane waiting forever; a legacy whole-desktop holder or
+   * queue blocks every lane (only legacy-era callers use that path).
+   */
+  canGrantLane(lane) {
+    if (this.legacyBusy()) return false
+    const desktop = this.lanes.get('desktop')
+    if (lane.kind === 'window') {
+      if (desktop !== undefined && (desktop.active.size > 0 || desktop.queue.length > 0)) return false
+      return lane.active.size === 0
+    }
+    if (lane.active.size > 0) return false
+    for (const other of this.lanes.values()) {
+      if (other !== lane && other.kind === 'window' && other.active.size > 0) return false
+    }
+    return true
+  }
+
+  /** Start one call in a lane. */
+  grantLane(lane, sessionId) {
+    lane.active.set(sessionId, (lane.active.get(sessionId) ?? 0) + 1)
+    lane.lastSession = sessionId
+    lane.lastActiveAt = this.now()
+    this.laneSlices += 1
+    this.recordAcquisition(sessionId, lane.key)
+  }
+
+  /** Start every call waiting in one lane row, resolving them together. */
+  grantLaneRow(lane, row) {
+    const index = lane.queue.indexOf(row)
+    if (index >= 0) lane.queue.splice(index, 1)
+    const waiters = row.waiters.splice(0, row.waiters.length)
+    const now = this.now()
+    const waitedMs = Math.max(0, now - row.enqueuedAt)
+    const previousSession = lane.lastSession
+    // Every row was queued because the lane was not grantable, so the call did
+    // wait; a different previous session is additional evidence of a handoff.
+    const switched = row.queued === true
+      || (previousSession !== null && previousSession !== row.sessionId)
+    lane.lastActiveAt = now
+    lane.lastSession = row.sessionId
+    if (switched) {
+      this.lastLaneHandoff = {
+        lane: lane.key,
+        from: row.lastSession ?? previousSession,
+        to: row.sessionId,
+        at: now,
+      }
+    }
+    for (const waiter of waiters) {
+      if (waiter.timer !== undefined) this.clearTimer(waiter.timer)
+      if (waiter.signal !== undefined) waiter.signal.removeEventListener?.('abort', waiter.onAbort)
+      lane.active.set(row.sessionId, (lane.active.get(row.sessionId) ?? 0) + 1)
+      this.laneSlices += 1
+      this.recordAcquisition(row.sessionId, lane.key)
+      waiter.resolve({ waitedMs, switched, lane: lane.key, kind: lane.kind })
+    }
+  }
+
+  /** Drop one lane waiter and its row when empty. */
+  removeLaneWaiter(lane, row, waiter) {
+    if (row === undefined) return
+    if (waiter.timer !== undefined) this.clearTimer(waiter.timer)
+    if (waiter.signal !== undefined) waiter.signal.removeEventListener?.('abort', waiter.onAbort)
+    const index = row.waiters.indexOf(waiter)
+    if (index >= 0) row.waiters.splice(index, 1)
+    if (row.waiters.length === 0) {
+      const queueIndex = lane.queue.indexOf(row)
+      if (queueIndex >= 0) lane.queue.splice(queueIndex, 1)
+    }
+  }
+
+  /** Ask for one window (or the desktop) lane. */
+  async beginLane(sessionId, toolName, signal, context) {
+    const resolved = this.resolveLaneContext(context)
+    const lane = this.laneEntry(resolved.key, resolved)
+    const startedAt = this.now()
+    if ((lane.active.get(sessionId) ?? 0) > 0) {
+      // Same-session reentrancy: an agent's parallel calls on one lane do not
+      // deadlock behind each other. Strict serialization is between sessions.
+      this.grantLane(lane, sessionId)
+      return { waitedMs: 0, switched: false, lane: lane.key, kind: lane.kind }
+    }
+    if (this.canGrantLane(lane) && lane.queue.length === 0) {
+      this.grantLane(lane, sessionId)
+      return { waitedMs: 0, switched: false, lane: lane.key, kind: lane.kind }
+    }
+    let row = lane.queue.find((candidate) => candidate.sessionId === sessionId)
+    if (row === undefined) {
+      row = { sessionId, toolName, waiters: [], enqueuedAt: this.now(), seq: ++this.laneSeq, lastSession: lane.lastSession, queued: true }
+      lane.queue.push(row)
+    }
+    this.laneWaits += 1
+    const waitStarted = this.now()
+    const granted = await new Promise((resolve, reject) => {
+      let settled = false
+      const waiter = {
+        toolName,
+        resolve: (value) => {
+          if (settled) return
+          settled = true
+          resolve(value)
+        },
+        reject: (error) => {
+          if (settled) return
+          settled = true
+          reject(error)
+        },
+      }
+      const timer = this.setTimer(() => {
+        this.removeLaneWaiter(lane, row, waiter)
+        this.laneRefusals += 1
+        waiter.reject(new CuaBusyError(
+          `界面操作排队：车道 ${lane.key === 'desktop' ? 'desktop（整屏操作）' : lane.key} 正被另一个代理使用，`
+            + `本次操作排队 ${Math.round(this.waitTimeoutMs / 60_000)} 分钟仍未轮到，已放弃。`
+            + '请稍后重试；只读工具（get_window_state 等）不受排队影响。',
+          { waitingMs: this.now() - waitStarted, holder: lane.lastSession, lane: lane.key, tool: toolName },
+        ))
+      }, this.waitTimeoutMs)
+      waiter.timer = timer
+      waiter.onAbort = () => {
+        this.clearTimer(timer)
+        this.removeLaneWaiter(lane, row, waiter)
+        const error = new Error('界面操作排队被取消')
+        error.name = 'AbortError'
+        waiter.reject(error)
+      }
+      if (signal !== undefined) {
+        if (signal.aborted === true) {
+          this.clearTimer(timer)
+          this.removeLaneWaiter(lane, row, waiter)
+          waiter.reject(Object.assign(new Error('界面操作排队被取消'), { name: 'AbortError' }))
+          return
+        }
+        waiter.signal = signal
+        signal.addEventListener('abort', waiter.onAbort, { once: true })
+      }
+      row.waiters.push(waiter)
+      row.toolName = toolName
+    })
+    // A waiter can be granted while its lane was drained by another finish.
+    return {
+      waitedMs: this.now() - startedAt,
+      switched: granted?.switched ?? false,
+      lane: lane.key,
+      kind: lane.kind,
+    }
+  }
+
+  /** Release one in-flight call from one lane. */
+  finishLane(sessionId, laneKey) {
+    const lane = this.lanes.get(laneKey)
+    if (lane === undefined) return
+    const count = lane.active.get(sessionId) ?? 0
+    if (count <= 0) return
+    if (count > 1) lane.active.set(sessionId, count - 1)
+    else lane.active.delete(sessionId)
+    lane.lastActiveAt = this.now()
+    this.consumeAcquisition(sessionId, laneKey)
+    let stillActive = false
+    for (const other of this.lanes.values()) {
+      if ((other.active.get(sessionId) ?? 0) > 0) {
+        stillActive = true
+        break
+      }
+    }
+    if (!stillActive) this.entry(sessionId).lastActiveAt = this.now()
+    this.scheduleLanes()
+  }
+
+  /**
+   * Grant whatever the lane rules allow next.
+   *
+   * Order: a queued desktop call wins once every lane is quiet (and blocks new
+   * window grants while queued); otherwise window lanes are granted in arrival
+   * order, one row per lane, so different windows progress in parallel.
+   */
+  scheduleLanes() {
+    if (this.legacyBusy()) return
+    const desktop = this.lanes.get('desktop')
+    if (desktop !== undefined && desktop.queue.length > 0) {
+      if (desktop.active.size === 0 && this.windowActiveTotal() === 0) {
+        this.grantLaneRow(desktop, desktop.queue[0])
+      }
+      return
+    }
+    const candidates = []
+    for (const lane of this.lanes.values()) {
+      if (lane.kind !== 'window') continue
+      if (lane.queue.length === 0 || lane.active.size > 0) continue
+      candidates.push(lane)
+    }
+    candidates.sort((left, right) => {
+      const leftRow = left.queue[0]
+      const rightRow = right.queue[0]
+      if (leftRow.enqueuedAt !== rightRow.enqueuedAt) return leftRow.enqueuedAt - rightRow.enqueuedAt
+      return leftRow.seq - rightRow.seq
+    })
+    for (const lane of candidates) {
+      if (lane.queue.length === 0) continue
+      this.grantLaneRow(lane, lane.queue[0])
+    }
+    this.pumpLegacy()
+  }
+
+  /** Start a queued legacy waiter once every lane has drained. */
+  pumpLegacy() {
+    if (this.holder !== null || this.queue.length === 0) return
+    if (this.laneActiveTotal() > 0) return
+    if (!this.lanesIdle()) return
+    this.releaseToNext()
+  }
+
+  /** Status rows for the lane plane. */
+  laneStatusList() {
+    const at = this.now()
+    const rows = []
+    for (const lane of this.lanes.values()) {
+      rows.push({
+        lane: lane.key,
+        kind: lane.kind,
+        pid: lane.pid,
+        windowId: lane.windowId,
+        active: [...lane.active.entries()].map(([sessionId, calls]) => ({ sessionId, calls })),
+        queue: lane.queue.map((row) => ({
+          sessionId: row.sessionId,
+          tool: row.toolName,
+          waitingMs: Math.max(0, at - row.enqueuedAt),
+          calls: row.waiters.length,
+        })),
+        lastSession: lane.lastSession,
+        idleMs: lane.active.size === 0 ? Math.max(0, at - lane.lastActiveAt) : 0,
+      })
+    }
+    rows.sort((left, right) => {
+      if (left.kind !== right.kind) return left.kind === 'desktop' ? -1 : 1
+      const leftBusy = left.active.length > 0 || left.queue.length > 0 ? 1 : 0
+      const rightBusy = right.active.length > 0 || right.queue.length > 0 ? 1 : 0
+      if (leftBusy !== rightBusy) return rightBusy - leftBusy
+      return right.idleMs - left.idleMs
+    })
+    return rows
+  }
+
+
   /** The holder's turn ended (or its agent went idle/disposed): hand the desktop over. */
   releaseTurn(sessionId) {
     if (this.holder !== sessionId) return
@@ -516,6 +1163,7 @@ export class CuaArbiter {
       this.holder = null
       this.holderSince = 0
     }
+    this.scheduleLanes()
   }
 
   /** Arm the burst idle handoff. */
@@ -555,10 +1203,14 @@ export class CuaArbiter {
   /** Move the lease to the first waiting session and wake its calls. */
   releaseToNext() {
     this.cancelHandoff()
+    // A lane holds part of the desktop: keep the legacy queue parked until the
+    // lanes drain, then `scheduleLanes()` pumps it again.
+    if (!this.lanesIdle()) return
     const next = this.queue.shift()
     if (next === undefined) {
       this.holder = null
       this.holderSince = 0
+      this.scheduleLanes()
       return
     }
     const waiters = next.waiters.splice(0, next.waiters.length)
@@ -599,6 +1251,12 @@ export class CuaArbiter {
       maxHoldMs: this.maxHoldMs,
       turnHardLimitMs: this.turnHardLimitMs,
       waitTimeoutMs: this.waitTimeoutMs,
+      // The lane plane, always present so older readers keep their fields and
+      // newer ones can show who occupies which window.
+      laneMode: true,
+      lanes: this.laneStatusList(),
+      laneCounters: { slices: this.laneSlices, waits: this.laneWaits, refusals: this.laneRefusals },
+      lastLaneHandoff: this.lastLaneHandoff,
       sessions: [...this.sessions.entries()].map(([sessionId, record]) => ({
         sessionId,
         snapshot: record.snapshot === undefined ? null : {
@@ -627,7 +1285,17 @@ export class CuaArbiter {
         waiter.reject(Object.assign(new Error('界面操作排队已停止'), { name: 'AbortError' }))
       }
     }
+    for (const lane of this.lanes.values()) {
+      for (const row of lane.queue.splice(0, lane.queue.length)) {
+        for (const waiter of row.waiters.splice(0, row.waiters.length)) {
+          if (waiter.timer !== undefined) this.clearTimer(waiter.timer)
+          waiter.reject(Object.assign(new Error('界面操作排队已停止'), { name: 'AbortError' }))
+        }
+      }
+      lane.active.clear()
+    }
     this.holder = null
     this.holderActive = 0
+    this.acquisitions.clear()
   }
 }

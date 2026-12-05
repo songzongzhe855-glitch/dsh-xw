@@ -100,31 +100,42 @@ node .\verify\real-profile.mjs D:\path\to\profile
 
 > 假 React 不跑 effect、没有真实 DOM，所以像素、hover、滚动与真实会话里的工具可见性仍需刷新后的 GUI 验证；smoke 断言的是结构与契约。
 
-## 界面操作排队（CUA 仲裁）
+## 界面操作排队（CUA 仲裁，多车道）
 
-电脑操作（Computer-Use）作用在**同一块桌面**上。两个 agent 同时点，就会互相把画面改掉：A 刚打开左侧栏，B 的点击落在 B 打开的编队页上。Host 半边因此在 `tools/execute` 上加了一层租约（`lib/cua-arbiter.js`）。
+电脑操作（Computer-Use）作用在**同一块桌面**上。两个 agent 同时点，就会互相把画面改掉：A 刚打开左侧栏，B 的点击落在 B 打开的编队页上。自 0.2.0 起 `lib/cua-arbiter.js` 不再只有「整块桌面一把租约」，而是**车道（lane）模型**：
 
-默认是**整轮排队**（`handoffMode: 'turn'`，用户要的“完全做完一个再让另一个做”）：
+- **窗口道**：调用同时给了 `pid` 和 `windowId`（或 `window_id`），且工具作用在具体窗口上（`click` / `double_click` / `right_click` / `type_text` / `press_key` / `hotkey` / `scroll` / `drag` / `set_window_frame` / `get_window_state` / `zoom`）→ 进入 `win:<pid>:<windowId>` 车道。**不同窗口的车道可以同时执行**；同一车道的调用严格按到达顺序串行。
+- **desktop 道**：无法钉到某一个窗口的操作走 `desktop` 独占道 —— `launch_app`、`bring_to_front`（focus）、`browser_*`、只有屏幕坐标的点击、整屏截图、`get_desktop_state`、以及其它无法判定目标的操作。desktop 道执行时任何窗口道都不能开工；反过来窗口道执行时 desktop 调用要等它们全部结束。
+- **公平性**：desktop 道一旦有人排队，就**不再放行新的窗口道**（已执行的那批跑完后交给 desktop），避免窗口道用持续流量把 desktop 饿死；同一车道内部按到达顺序 FIFO（同一会话的并行调用合并成一行）；不同窗口之间按到达先后放行。
+- **同会话可重入**：同一会话在同一条车道上并发调用直接放行（与自己不互斥，不会死锁）；「严格串行」约束的是**不同会话**对同一窗口的写操作。
+- **旧行为兼容**：不带车道上下文的 `begin(session, tool, signal)` 仍走旧的整桌面租约（`handoffMode: 'turn' | 'burst'`、`releaseTurn`、`turnHardLimitMs` 全部保留，旧的回归用例原样通过）。生产接线（`tools/execute`）总是显式传车道；`finish(session)` 不传上下文时释放该会话最近一次车道占用。
+- 只读工具（`get_window_state` / `list_windows` / `zoom` …）仍然**不排队**。
+- 等太久（`waitTimeoutMs`，默认 10 分钟）如实返回 `CUA_BUSY` 失败，`detail.lane` 指出是哪条车道；调用方取消立即退出队列。
+- 车道状态：`cuaArbiter.status()` 新增 `lanes`（每条车道的占用 `active`、排队 `queue`、最近的会话 `lastSession`、空闲时长 `idleMs`）、`laneCounters`（车道租约/排队/拒绝次数）、`lastLaneHandoff`；原有字段（`holder` / `queue` / `handoffMode` / `sessions` …）保留。`plugin_drawers { action: 'cua' }` 会多打印「车道：…占用/排队…」。
 
-- 控制类工具（`click` / `type_text` / `launch_app` / `set_window_frame` / `browser_*` 等）按到达顺序排队；同一会话可重入；只读工具（`get_window_state` / `list_windows` / `zoom` …）不排队。
-- 下一个 agent 要等**当前会话的这一轮结束**（agent 空闲）才拿到桌面；同轮里的多次工具调用不会被打断。
-- 安全上限 `turnHardLimitMs`（默认 15 分钟）：持有者卡死时强制交棒，不会永久锁住桌面。
-- 也可切到 `handoffMode: 'burst'`（碎片错峰）：空闲 `idleHandoffMs`（1.2s）交棒，连续占用超过 `maxHoldMs`（8s）且有人等待时让出一次。
-- 等太久（`waitTimeoutMs`，默认 10 分钟）如实返回 `CUA_BUSY` 失败，提示稍后重试；调用方取消立即退出队列。
-- **窗口布局回滚（精细模式）**：每个会话第一次动桌面时，插件自己读一次窗口列表，记下它开工前的窗口位置/大小/焦点，作为该会话的「回滚点」；被别的 agent 插队后拿回桌面时，先按回滚点恢复仍然存在的窗口（`set_window_frame` + `bring_to_front`），再把一段 `[界面恢复]` 写进该会话下一次 CUA 结果的 `[界面操作排队]` 提示里。不存在/已关闭的窗口只报告、不替你重开或关闭应用。
-- 每个会话还记「最近一次快照（窗口/焦点/元素数）+ 最近 12 次操作」；回来时的提示会说明等待期间谁动过、你上次快照与操作是什么，并提醒旧坐标 / `element_token` 可能失效。
+## 快照/回滚 v2
 
-查看：`plugin_drawers { action: 'cua' }`（占用人、队列、模式、累计租约/排队/拒绝次数、最近交棒、各会话快照与回滚点、内部读窗自检）；会话页签 payload 里也有 `cua` 字段。
+每个会话第一次动桌面时，插件读一次 `list_windows`，把当时的窗口位置/大小、**叠放顺序（`z_index`，越大越靠前）与最小化状态**记为该会话的回滚点；被别的 agent 插队后拿回车道时恢复：
 
-**边界（诚实说明）**：这层回滚是**窗口级**的（窗口位置/大小/前后台），不是像素级录像，也不能重建任意应用内部的 UI 状态（例如把 DSH 的某个面板重新点开、把网页滚动到原来的位置）。这类状态属于应用自己；通用插件只能替你把窗口摆回去并提醒 agent 重新取快照。另：DSH 这类 GPU 合成窗口在被程序调整过尺寸后，窗口级截图可能暂时全黑，验收请用整屏截图。
+1. 按回滚点设置仍然存在的窗口的 frame；
+2. 按**保存的 z 序升序**逐个 `bring_to_front`（最低的先抬），最后再把保存的前台窗口提到最前；
+3. 重新读一次 `list_windows`，用 `verifyLayoutRestore()` 与回滚点比对（位置/尺寸容差 2px、焦点、叠放顺序），把「位置成功几/几、抬高几/几、核对一致或有 N 处差异、焦点是否恢复、叠放顺序是否一致」写进该会话下一次 CUA 结果前的 `[界面恢复]` 提示。
+
+- 窗口车道交棒时只恢复**该车道对应的那个窗口**，不打乱其它车道的窗口；desktop 道/旧整桌面租约交棒时恢复整个桌面布局。
+- **已关闭的窗口不重开、也不杀任何窗口**：只在提示里列出「已不在」。
+- **最小化状态只记录、不恢复**：CUA 工具面没有最小化/还原接口，强行设置 frame 反而会把它弹出来；这类窗口在提示里单独列出「只记录不恢复」。
+- 叠放顺序只有在恢复前后的窗口列表都报告了 `z_index` 时才可能核对；缺一边就写「未核对」，不假装一致。
+
+**边界（诚实说明）**：回滚是**窗口级**的（位置/大小/前后台/叠放），不是像素级录像，也不能重建任意应用内部的 UI 状态（例如把 DSH 的某个面板重新点开、把网页滚动到原来的位置）。这类状态属于应用自己；通用插件只能替你把窗口摆回去并提醒 agent 重新取快照。另：DSH 这类 GPU 合成窗口在被程序调整过尺寸后，窗口级截图可能暂时全黑，验收请用整屏截图。
+
 ## 文件
 
 ```
 dsh-xw-plugins/
-├─ index.js              Host 半边：证据采集、分类、路由、plugin_drawers 工具、按会话限制、CUA 仲裁接线
+├─ index.js              Host 半边：证据采集、分类、路由、plugin_drawers 工具、按会话限制、CUA 车道仲裁与回滚接线
 ├─ client.js             客户端半边：会话页签「插件」（官方插件页样式的单页）
 ├─ lib/classify.js       纯函数分类核心（无 I/O，可独立测试）
-├─ lib/cua-arbiter.js    纯函数桌面租约：排队、错峰、快照台账（无 I/O，可独立测试）
+├─ lib/cua-arbiter.js    纯函数 CUA 仲裁：多车道、旧整桌面租约、快照台账、v2 回滚计划与核对（无 I/O，可独立测试）
 ├─ package.json          dsh.client 声明；作为 dsh-xw-agents 的 Loader 行被加载
 ├─ locale/zh.json        插件元数据（标题 / 描述）
 ├─ locale/en.json

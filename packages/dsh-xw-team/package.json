@@ -1,6 +1,6 @@
 {
   "name": "dsh-xw-team",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Agent team chrome for a session: the leader pill in the title bar, a leader mark on the sidebar session row, and the team entry in the subagent footer.",
   "license": "MIT",
   "author": "xiwei",

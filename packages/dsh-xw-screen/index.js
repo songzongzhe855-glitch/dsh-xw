@@ -11,10 +11,11 @@
  */
 
 import { mkdir, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { normalizePlan, runPlan } from './lib/screen-plan.js'
+import { dedupeSnapshotFrames, pngDimensions, snapshotFileName } from './lib/screen-shot.js'
 
 export const name = 'dsh-xw-screen'
 
@@ -22,6 +23,71 @@ export const name = 'dsh-xw-screen'
 export const inject = []
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
+
+/**
+ * Root for `saveSnapshots` files.
+ *
+ * The plugin's own state directory by default; `DSH_XW_SCREEN_SNAPSHOTS`
+ * redirects it (tests and read-only installations).
+ */
+function snapshotRoot() {
+  const override = process.env.DSH_XW_SCREEN_SNAPSHOTS
+  if (typeof override === 'string' && override !== '') return override
+  return join(MODULE_DIR, 'snapshots')
+}
+
+/** A session id safe to use as one directory name under the snapshot root. */
+function sessionSegment(sessionId) {
+  const text = typeof sessionId === 'string' ? sessionId : ''
+  const safe = text.replace(/[^\w.-]+/g, '-').slice(0, 40)
+  return safe === '' ? 'session' : safe
+}
+
+/** The path shown to the model: relative to the package dir when possible. */
+function displayPath(absolute) {
+  const rel = relative(MODULE_DIR, absolute)
+  if (rel === '' || rel.startsWith('..')) return absolute
+  return rel.split('\\').join('/')
+}
+
+/** File extension for one CUA media type. */
+function extensionFor(mediaType) {
+  if (mediaType === 'image/jpeg') return 'jpg'
+  if (mediaType === 'image/webp') return 'webp'
+  if (mediaType === 'image/gif') return 'gif'
+  return 'png'
+}
+
+/**
+ * Write one snapshot into the state directory and report path + pixel size.
+ * @returns `{ path, bytes, width?, height? }` or undefined when not written.
+ */
+async function saveSnapshotFile(ctx, sessionId, image, order, stamp) {
+  let bytes
+  try {
+    bytes = Buffer.from(String(image?.data ?? ''), 'base64')
+  } catch {
+    return undefined
+  }
+  if (bytes.length === 0) return undefined
+  const mediaType = typeof image?.mediaType === 'string' ? image.mediaType : 'image/png'
+  const directory = join(snapshotRoot(), sessionSegment(sessionId), String(stamp))
+  const filename = snapshotFileName(order, image?.label, extensionFor(mediaType))
+  try {
+    await mkdir(directory, { recursive: true })
+    const absolute = join(directory, filename)
+    await writeFile(absolute, bytes)
+    const dimensions = pngDimensions(bytes)
+    return {
+      path: displayPath(absolute),
+      bytes: bytes.length,
+      ...(dimensions === undefined ? {} : { width: dimensions.width, height: dimensions.height }),
+    }
+  } catch (error) {
+    ctx.logger?.warn?.(`[dsh-xw-screen] 截图落盘失败：${messageOf(error)}`)
+    return undefined
+  }
+}
 
 /** Images produced by one batch, keyed by its tool execution. */
 const batchContent = new WeakMap()
@@ -212,6 +278,17 @@ const PARAMETERS = {
       },
     },
     stopOnError: { type: 'boolean', description: 'Default true: stop the plan at the first failed step.' },
+    saveSnapshots: {
+      type: 'boolean',
+      description: 'When true, every `snapshot` image is also written into the plugin state directory (`snapshots/…`) '
+        + 'and the result reports file paths + pixel sizes. Consecutive pixel-identical frames are de-duplicated '
+        + '(one file and one inline image kept). Default false: inline images only, unchanged behaviour.',
+    },
+    maxDimension: {
+      type: 'number',
+      description: 'Optional plan-wide snapshot width cap (160..2000). Window captures pass it to the CUA max_dimension; '
+        + 'whole-desktop captures have no resize knob and keep their native size.',
+    },
   },
 }
 
@@ -223,7 +300,26 @@ const OUTPUT = {
   properties: {
     ok: { type: 'boolean' },
     message: { type: 'string' },
-    images: { type: 'integer' },
+    images: { type: 'integer', description: 'How many screenshots were returned inline with this result.' },
+    saved: { type: 'integer', description: 'How many snapshots were written to disk (saveSnapshots only).' },
+    snapshots: {
+      type: 'array',
+      description: 'Saved snapshot files (saveSnapshots only); duplicate frames point at the kept file.',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['step', 'path'],
+        properties: {
+          step: { type: 'number', description: '1-based plan step number that captured it.' },
+          label: { type: 'string', description: 'Snapshot caption.' },
+          path: { type: 'string', description: 'Path relative to the package directory (or absolute when redirected).' },
+          width: { type: 'number', description: 'Pixel width, when the image is a PNG whose header could be read.' },
+          height: { type: 'number', description: 'Pixel height, same availability as width.' },
+          bytes: { type: 'integer', description: 'File size in bytes.' },
+          duplicateOf: { type: 'string', description: 'Kept file path when this frame is a consecutive duplicate.' },
+        },
+      },
+    },
   },
 }
 
@@ -275,6 +371,9 @@ async function runBatch(ctx, args, exec) {
     return { ok: false, message: 'screen_batch 需要在一个 agent 会话里调用', images: 0 }
   }
   const signal = exec.signal
+  const saveSnapshots = args?.saveSnapshots === true
+  const maxDimension = typeof args?.maxDimension === 'number' ? args.maxDimension : undefined
+  const stamp = Date.now()
   await dispatch(ctx, agent, 'cua_driver_native__start_session', {}, signal)
   let leased = false
   try {
@@ -286,24 +385,75 @@ async function runBatch(ctx, args, exec) {
       toolName,
       stepArgs,
       stepSignal ?? signal,
-    ), { signal, stopOnError: args?.stopOnError !== false })
+    ), { signal, stopOnError: args?.stopOnError !== false, snapshotMaxDimension: maxDimension })
+    const frames = saveSnapshots
+      ? dedupeSnapshotFrames(result.images)
+      : result.images.map((image, index) => ({ image, index, duplicateOf: undefined }))
     const blocks = []
     const fallbackPaths = []
-    for (const [index, image] of result.images.entries()) {
-      const persisted = await persistImage(ctx, image, index)
+    const snapshots = []
+    const snapshotLines = []
+    const savedByIndex = new Map()
+    let saved = 0
+    let saveFailed = 0
+    for (const entry of frames) {
+      const image = entry.image
+      // A consecutive duplicate is neither written nor returned again: one file
+      // and one inline image are kept for the identical moment.
+      if (saveSnapshots && entry.duplicateOf !== undefined) {
+        const kept = savedByIndex.get(entry.duplicateOf)
+        if (kept !== undefined) {
+          snapshots.push({
+            step: image.step,
+            label: image.label,
+            path: kept.path,
+            ...(kept.width === undefined ? {} : { width: kept.width }),
+            ...(kept.height === undefined ? {} : { height: kept.height }),
+            duplicateOf: kept.path,
+          })
+          snapshotLines.push(`第 ${String(entry.index + 1)} 张与上一张像素完全相同，已去重（沿用 ${kept.path}）`)
+          continue
+        }
+      }
+      if (saveSnapshots) {
+        const savedFile = await saveSnapshotFile(ctx, agent.id, image, saved + 1, stamp)
+        if (savedFile === undefined) {
+          saveFailed += 1
+        } else {
+          saved += 1
+          const snapshot = {
+            step: image.step,
+            label: image.label,
+            path: savedFile.path,
+            ...(savedFile.width === undefined ? {} : { width: savedFile.width }),
+            ...(savedFile.height === undefined ? {} : { height: savedFile.height }),
+            bytes: savedFile.bytes,
+          }
+          savedByIndex.set(entry.index, snapshot)
+          snapshots.push(snapshot)
+          const sizeText = savedFile.width === undefined ? '' : `，${String(savedFile.width)}×${String(savedFile.height)}`
+          snapshotLines.push(`截图已保存：${savedFile.path}（${String(savedFile.bytes)} 字节${sizeText}）`)
+        }
+      }
+      const persisted = await persistImage(ctx, image, entry.index)
       if (persisted.block !== undefined) blocks.push(persisted.block)
       else if (persisted.path !== undefined) fallbackPaths.push(persisted.path)
     }
-    const lines = [
-      `屏幕批处理：共 ${String(steps.length)} 步，失败 ${String(result.failed)} 步，截图 ${String(result.images.length)} 张。`,
-      ...result.lines,
-    ]
+    const headline = `屏幕批处理：共 ${String(steps.length)} 步，失败 ${String(result.failed)} 步，`
+      + `截图 ${String(result.images.length)} 张${saveSnapshots ? `，落盘 ${String(saved)} 张` : ''}。`
+    const lines = [headline, ...result.lines, ...snapshotLines]
+    if (saveFailed > 0) lines.push(`有 ${String(saveFailed)} 张截图落盘失败（内联图仍按原样返回）。`)
     if (fallbackPaths.length > 0) lines.push(`截图已落盘：${fallbackPaths.join('；')}`)
     const message = lines.join('\n')
     batchContent.set(exec, [{ type: 'text', text: message }, ...blocks])
-    return { ok: result.failed === 0, message, images: result.images.length }
+    return {
+      ok: result.failed === 0,
+      message,
+      images: blocks.length,
+      ...(saveSnapshots ? { saved, snapshots } : {}),
+    }
   } catch (error) {
-    return { ok: false, message: `屏幕批处理失败：${messageOf(error)}`, images: 0 }
+    return { ok: false, message: `屏幕批处理失败：${messageOf(error)}`, images: 0, saved: 0 }
   } finally {
     if (leased) releaseDesktop(agent.id)
   }
@@ -322,7 +472,9 @@ function install(ctx) {
     description: 'Run a short Computer-Use plan in ONE call: the model writes the ordered steps once, the program '
       + 'executes them (click/type/key/hotkey/scroll/wait/focus/launch) and returns the screenshots you asked for '
       + 'with `snapshot` steps all together at the end. Use it for simple or repetitive screen work instead of one '
-      + 'model round trip per click. Maximum 40 steps, 4 snapshots, waits up to 15s.',
+      + 'model round trip per click. Set saveSnapshots:true to also write snapshots under the plugin state directory and '
+      + 'get paths + pixel sizes (consecutive identical frames are de-duplicated); maxDimension caps window-snapshot '
+      + 'width. Maximum 40 steps, 4 snapshots, waits up to 15s.',
     parameters: PARAMETERS,
     output: {
       schema: OUTPUT,
