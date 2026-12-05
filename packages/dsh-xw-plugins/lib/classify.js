@@ -108,6 +108,7 @@ function resolveExport(value, depth = 0) {
 export function parseManifestFacts(manifest) {
   if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) {
     return {
+      name: undefined,
       hasClient: false,
       clientPlatform: undefined,
       hasBundle: false,
@@ -117,6 +118,7 @@ export function parseManifestFacts(manifest) {
       keywords: [],
       hostEntry: undefined,
       clientEntry: undefined,
+      exports: undefined,
     }
   }
   const dsh = manifest.dsh !== null && typeof manifest.dsh === 'object' ? manifest.dsh : {}
@@ -126,6 +128,7 @@ export function parseManifestFacts(manifest) {
   const exportsField = manifest.exports !== null && typeof manifest.exports === 'object' ? manifest.exports : {}
   const clientExport = exportsField['./client']
   return {
+    name: typeof manifest.name === 'string' && manifest.name.trim() !== '' ? manifest.name : undefined,
     // Either half of the same declaration counts: a package may ship the client
     // export without the `dsh.client` block, and client-modules still refuses it
     // when nothing resolves. A null/undefined `./client` export is not a client.
@@ -138,7 +141,157 @@ export function parseManifestFacts(manifest) {
     keywords: stringList(manifest.keywords),
     hostEntry: resolveExport(exportsField['.']) ?? (typeof manifest.main === 'string' ? manifest.main : undefined),
     clientEntry: clientExport === undefined ? undefined : resolveExport(clientExport),
+    // Kept so the Host can resolve the subpath exports of bundle patch rows
+    // (`dsh-design-studio/tool` → `exports['./tool']` → `./lib/tool.js`).
+    exports: exportsField,
   }
+}
+
+/**
+ * Resolve one package subpath export to its relative file.
+ *
+ * A bundle patch names Loader rows by package specifier: the row for the
+ * package itself uses the bare name, every other row uses a subpath
+ * (`pkg/tool`, `pkg/skill`, `pkg/auto`). The implementing module is whichever
+ * `exports` entry owns that subpath, including a single `*` wildcard pattern.
+ * This is a pure lookup on the parsed manifest; unresolved subpaths return
+ * undefined and the Host falls back to a conventional file probe.
+ *
+ * @param exportsField - the parsed `exports` object (or anything).
+ * @param subpath - `.` for the package root, otherwise `./tool`, `./a/b`.
+ * @returns a package-relative file path, or undefined.
+ */
+export function resolveSubpathExport(exportsField, subpath) {
+  if (typeof subpath !== 'string' || subpath === '') return undefined
+  if (typeof exportsField === 'string') return subpath === '.' ? exportsField : undefined
+  if (exportsField === null || typeof exportsField !== 'object' || Array.isArray(exportsField)) return undefined
+  if (subpath === '.') return resolveExport(exportsField['.'])
+  const direct = exportsField[subpath]
+  if (direct !== undefined) return resolveExport(direct)
+  // One wildcard pattern, as npm packages and DSH bundles both use:
+  // `"./*": "./lib/*.js"` makes `./tool` resolve to `./lib/tool.js`.
+  for (const [key, value] of Object.entries(exportsField)) {
+    const star = key.indexOf('*')
+    if (star < 0) continue
+    const prefix = key.slice(0, star)
+    const suffix = key.slice(star + 1)
+    if (!subpath.startsWith(prefix) || !subpath.endsWith(suffix)) continue
+    if (subpath.length < prefix.length + suffix.length) continue
+    const middle = subpath.slice(prefix.length, subpath.length - suffix.length)
+    const target = resolveExport(value)
+    if (typeof target === 'string') return target.replace(/\*/g, middle)
+  }
+  return undefined
+}
+
+/** Strip inline YAML comments and matching quotes from one scalar. */
+function patchScalar(raw) {
+  let value = typeof raw === 'string' ? raw.trim() : ''
+  if (value === '') return ''
+  const comment = value.search(/\s#/)
+  if (comment >= 0) value = value.slice(0, comment).trim()
+  if (value.length >= 2) {
+    const first = value[0]
+    const last = value[value.length - 1]
+    if ((first === "'" && last === "'") || (first === '"' && last === '"')) value = value.slice(1, -1)
+  }
+  return value
+}
+
+/**
+ * Extract this package's Loader rows from its own bundle patch.
+ *
+ * A DSH bundle manifest points `dsh.bundle.patch` at a Loader patch whose
+ * `insert:` list names every row it contributes. Only the package's own rows
+ * matter here, and rows are keyed by module specifier: `pkg` for the package
+ * itself, `pkg/tool` for a subpath row. The main entry (`exports['.']`) is often
+ * a thin composition root that registers nothing, while the real capabilities
+ * live in the subpath modules — the exact shape that made a design workbench
+ * look like it had no tools.
+ *
+ * The parser is deliberately line/indent based, not a YAML implementation:
+ * patches are hand-written lists of scalars, and nested `config:` blocks (an
+ * agent preset row's `plugins:` list, for example) must NOT be mistaken for
+ * top-level rows. It only accepts scalars at the row's own indentation, so a
+ * nested row is ignored.
+ *
+ * @param patchText - the patch file text (anything else yields no rows).
+ * @param packageName - the package whose rows to keep.
+ * @returns `[{ name, subpath, disabled }]` in document order, deduplicated.
+ */
+export function parseBundlePatchEntries(patchText, packageName) {
+  if (typeof patchText !== 'string' || patchText === '') return []
+  if (typeof packageName !== 'string' || packageName === '') return []
+  const prefix = `${packageName}/`
+  const rows = []
+  const seen = new Set()
+  let insertIndent = -1
+  let rowIndent = -1
+  let row
+
+  const finishRow = () => {
+    if (row === undefined) return
+    const candidate = row.name
+    if (typeof candidate === 'string' && candidate !== '' && (candidate === packageName || candidate.startsWith(prefix))) {
+      if (!seen.has(candidate)) {
+        seen.add(candidate)
+        rows.push({
+          name: candidate,
+          subpath: candidate === packageName ? '.' : `./${candidate.slice(prefix.length)}`,
+          disabled: row.disabled,
+        })
+      }
+    }
+    row = undefined
+  }
+
+  for (const rawLine of patchText.split(/\r?\n/)) {
+    const line = rawLine.replace(/\t/g, '  ')
+    if (line.trim() === '' || /^\s*#/.test(line)) continue
+    const indent = line.length - line.trimStart().length
+    const text = line.trim()
+    if (insertIndent < 0) {
+      if (/^-\s*insert\s*:\s*(?:#.*)?$/.test(text)) insertIndent = indent
+      continue
+    }
+    if (indent <= insertIndent) {
+      // A new top-level patch item ends this insert block (another `insert:` or
+      // an `id:` override); a nested list can never reach this branch.
+      finishRow()
+      rowIndent = -1
+      if (/^-\s*insert\s*:\s*(?:#.*)?$/.test(text)) {
+        insertIndent = indent
+        continue
+      }
+      insertIndent = -1
+      continue
+    }
+    if (text.startsWith('-')) {
+      // A list item at the block's row indentation starts a row; a deeper list
+      // belongs to the previous row's `config:` and is ignored.
+      if (rowIndent >= 0 && indent > rowIndent) continue
+      finishRow()
+      rowIndent = indent
+      row = { name: undefined, disabled: false }
+      const inline = text.slice(1).trim()
+      const field = inline.match(/^([A-Za-z_][\w-]*)\s*:\s*(.*)$/)
+      if (field !== null) {
+        if (field[1] === 'name') row.name = patchScalar(field[2])
+        else if (field[1] === 'disabled') row.disabled = patchScalar(field[2]) === 'true'
+      }
+      continue
+    }
+    // A scalar field of the current row: `name:` / `disabled:`. Fields of a
+    // nested `config:` sit deeper than the row's own indentation and are
+    // skipped, so a preset's plugin list cannot masquerade as inserted rows.
+    if (row === undefined || indent !== rowIndent + 2) continue
+    const field = text.match(/^([A-Za-z_][\w-]*)\s*:\s*(.*)$/)
+    if (field === null) continue
+    if (field[1] === 'name') row.name = patchScalar(field[2])
+    else if (field[1] === 'disabled') row.disabled = patchScalar(field[2]) === 'true'
+  }
+  finishRow()
+  return rows
 }
 
 /**
@@ -293,25 +446,34 @@ const PROMPT_INJECT = /\[\s*["'`]systemPrompt["'`]\s*\]/
 
 /**
  * Count the capability registrations in one Host module's source.
- * @param source - file text; anything else counts as zero evidence.
+ *
+ * `source` may be a single file's text or an array of module texts. Each module
+ * is stripped and scanned INDEPENDENTLY: a bundle's modules are written by
+ * different authors and the lightweight stripper can end one file in a
+ * non-code state (a regex literal or an unusual template), which would
+ * otherwise swallow every module appended after it. A marker in any module
+ * counts; the array form exists exactly so subpath rows are not lost.
+ *
+ * @param source - file text or array of module texts; anything else counts as zero evidence.
  * @returns one count per marker family; unknown text yields all zeros.
  */
 export function scanSourceMarkers(source) {
-  const rawText = typeof source === 'string' ? source : ''
-  const text = stripNonCode(rawText)
+  const sources = Array.isArray(source) ? source : [source]
   const counts = { tools: 0, skills: 0, prompt: 0, commands: 0, services: 0, providers: 0 }
-  if (text === '') return counts
-  for (const [key, pattern] of Object.entries(MARKER_PATTERNS)) {
-    pattern.lastIndex = 0
-    counts[key] = (text.match(pattern) ?? []).length
-  }
-  if (counts.prompt === 0) {
+  let promptByReference = false
+  for (const item of sources) {
+    const rawText = typeof item === 'string' ? item : ''
+    const text = stripNonCode(rawText)
+    if (text === '') continue
+    for (const [key, pattern] of Object.entries(MARKER_PATTERNS)) {
+      pattern.lastIndex = 0
+      counts[key] += (text.match(pattern) ?? []).length
+    }
     PROMPT_REF.lastIndex = 0
-    // A single "it touches the system prompt" bit is the honest summary: the
-    // minified registration cannot be counted per call site.
     const referenced = (text.match(PROMPT_REF) ?? []).length > 0
-    counts.prompt = referenced || PROMPT_INJECT.test(rawText) ? 1 : 0
+    if ((referenced || PROMPT_INJECT.test(rawText)) && counts.prompt === 0) promptByReference = true
   }
+  if (counts.prompt === 0 && promptByReference) counts.prompt = 1
   return counts
 }
 
@@ -493,41 +655,48 @@ export function classify(facts) {
  * anything. A plugin whose names come from a variable it cannot resolve simply
  * yields no candidate, and its switch says the mapping failed.
  *
- * @param source - raw Host module source text (comments and imports included).
+ * @param source - raw Host module source text (comments and imports included),
+ *   or an array of module texts for one bundle.
  * @returns distinct tool-name candidates in source order.
  */
 export function scanToolNames(source) {
-  const raw = typeof source === 'string' ? source : ''
-  if (raw === '') return []
-  const code = stripNonCode(raw)
-  if (!/(?:ctx\s*\.\s*tools|tools)\s*\.\s*register\s*\(/.test(code)) return []
+  const sources = Array.isArray(source) ? source : [source]
+  const raws = sources.filter((item) => typeof item === 'string' && item !== '')
+  if (raws.length === 0) return []
+  // The proof of "this package registers tools" may live in one bundle row while
+  // the name literals live in the main entry (design workbenches do exactly
+  // this), so the proof is checked across every module and the literals are
+  // extracted from each module independently.
+  const provesRegistration = raws.some((raw) => /(?:ctx\s*\.\s*tools|tools)\s*\.\s*register\s*\(/.test(stripNonCode(raw)))
+  if (!provesRegistration) return []
   // Literals are read from raw source (comments removed only at the match
   // level), because comments in a followed sibling would otherwise hand this
   // package the names another plugin's documentation quotes.
   const names = []
-  const add = (name, index) => {
+  const add = (name, index, raw) => {
     if (typeof name !== 'string' || name === '') return
     if (!/^[A-Za-z0-9_.-]{1,120}$/.test(name)) return
     if (inComment(raw, index)) return
     if (!names.includes(name)) names.push(name)
   }
-  // `ctx.tools.register({ name: 'x' })`, `ctx.tools.register(defineTool({ name: 'x' }))`
-  // and minified `register({name:"x"` all land here. The bounded bridge may not
-  // cross a closing brace: the name is the first field of the definition object.
-  const registerName = /(?:ctx\s*\.\s*tools|tools)\s*\.\s*register\s*\(\s*(?:defineTool\s*\(\s*)?\{[^}]{0,800}?name\s*:\s*['"`]([A-Za-z0-9_.-]{1,120})['"`]/g
-  for (const match of raw.matchAll(registerName)) add(match[1], match.index)
-  // A definition hoisted above the call: `const shot = defineTool({ name: 'screenshot', … })`,
-  // later passed to `tools.register(shot)`.
-  const definedName = /defineTool\s*\(\s*\{[^}]{0,800}?name\s*:\s*['"`]([A-Za-z0-9_.-]{1,120})['"`]/g
-  for (const match of raw.matchAll(definedName)) add(match[1], match.index)
-  // A definition module can be imported instead of inlined: the registration
-  // call lives in `index.js` while the names are object fields in
-  // `lib/tools.js`. The followed source concatenates both, so every `name`
-  // literal becomes a candidate here. `mapRowTools` then keeps only the names
-  // the live registry actually has, so a stray literal can only produce a
-  // candidate, never a claim on another package's tool.
-  const anyDefinitionName = /\bname\s*:\s*['"`]([A-Za-z0-9_.-]{1,120})['"`]/g
-  for (const match of raw.matchAll(anyDefinitionName)) add(match[1], match.index)
+  for (const raw of raws) {
+    // `ctx.tools.register({ name: 'x' })`, `ctx.tools.register(defineTool({ name: 'x' }))`
+    // and minified `register({name:"x"` all land here. The bounded bridge may not
+    // cross a closing brace: the name is the first field of the definition object.
+    const registerName = /(?:ctx\s*\.\s*tools|tools)\s*\.\s*register\s*\(\s*(?:defineTool\s*\(\s*)?\{[^}]{0,800}?name\s*:\s*['"`]([A-Za-z0-9_.-]{1,120})['"`]/g
+    for (const match of raw.matchAll(registerName)) add(match[1], match.index, raw)
+    // A definition hoisted above the call: `const shot = defineTool({ name: 'screenshot', … })`,
+    // later passed to `tools.register(shot)`.
+    const definedName = /defineTool\s*\(\s*\{[^}]{0,800}?name\s*:\s*['"`]([A-Za-z0-9_.-]{1,120})['"`]/g
+    for (const match of raw.matchAll(definedName)) add(match[1], match.index, raw)
+    // A definition module can be imported instead of inlined: the registration
+    // call lives in `tool.js` while the names are object fields in `index.js`.
+    // Every `name` literal becomes a candidate here; `mapRowTools` then keeps
+    // only the names the live registry actually has, so a stray literal can only
+    // produce a candidate, never a claim on another package's tool.
+    const anyDefinitionName = /\bname\s*:\s*['"`]([A-Za-z0-9_.-]{1,120})['"`]/g
+    for (const match of raw.matchAll(anyDefinitionName)) add(match[1], match.index, raw)
+  }
   return names
 }
 
@@ -541,19 +710,22 @@ export function scanToolNames(source) {
  * `scanToolNames`, this only answers after the source proves it registers
  * tools; a candidate prefix is always cross-checked against the live registry.
  *
- * @param source - raw Host module source text (comments and imports included).
+ * @param source - raw Host module source text (comments and imports included),
+ *   or an array of module texts for one bundle.
  * @returns distinct literal prefixes in source order.
  */
 export function scanToolPrefixes(source) {
-  const raw = typeof source === 'string' ? source : ''
-  if (raw === '') return []
-  const code = stripNonCode(raw)
-  if (!/(?:ctx\s*\.\s*tools|tools)\s*\.\s*register\s*\(/.test(code)) return []
+  const sources = Array.isArray(source) ? source : [source]
+  const raws = sources.filter((item) => typeof item === 'string' && item !== '')
+  if (raws.length === 0) return []
+  if (!raws.some((raw) => /(?:ctx\s*\.\s*tools|tools)\s*\.\s*register\s*\(/.test(stripNonCode(raw)))) return []
   const prefixes = []
-  for (const match of raw.matchAll(/`([A-Za-z0-9_.-]{2,60})\$\{/g)) {
-    if (inComment(raw, match.index)) continue
-    const prefix = match[1]
-    if (!prefixes.includes(prefix)) prefixes.push(prefix)
+  for (const raw of raws) {
+    for (const match of raw.matchAll(/`([A-Za-z0-9_.-]{2,60})\$\{/g)) {
+      if (inComment(raw, match.index)) continue
+      const prefix = match[1]
+      if (!prefixes.includes(prefix)) prefixes.push(prefix)
+    }
   }
   return prefixes
 }

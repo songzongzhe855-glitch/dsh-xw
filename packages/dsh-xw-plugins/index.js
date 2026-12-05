@@ -51,13 +51,16 @@ import {
   kindOf,
   KIND_META,
   localized,
+  parseBundlePatchEntries,
   parseManifestFacts,
+  resolveSubpathExport,
   scanSourceMarkers,
   scanToolNames,
   scanToolPrefixes,
   summarize,
 } from './lib/classify.js'
 import { CuaArbiter, CuaBusyError, cuaToolKind } from './lib/cua-arbiter.js'
+import { imagesOf, normalizePlan, runPlan } from './lib/screen-plan.js'
 
 export const name = 'dsh-xw-plugins'
 
@@ -394,47 +397,123 @@ async function readBounded(path) {
 /** Relative module specifiers in one source file, for one-level re-export following. */
 const RELATIVE_SPECIFIER = /(?:from\s*|import\s*\(\s*|require\s*\(\s*)['"](\.[^'"]+)['"]/g
 
+/** Bound on files merged for one package: the main entry plus bundle rows. */
+const MAX_SOURCE_FILES = 12
+
 /**
- * Read the Host module's source, bounded, following up to three relative
- * imports/re-exports.
+ * Collect one module's text plus up to three of its relative imports.
  *
- * The primary file is the manifest's `main`/`exports['.']`, but real bundles
- * often keep the registration in a sibling (`export { apply } from './lib/apply.js'`).
- * One level of relative modules catches that without pulling in a dependency
- * graph. Paths escaping the package directory are ignored.
+ * Every file is pushed as its OWN entry into `out`: the classifier scans each
+ * module independently, because concatenating modules lets one file's lexer
+ * state swallow the next one's registrations. Paths escaping the package
+ * directory are ignored, and a shared `seen` set keeps a main entry and a
+ * bundle row from reading the same file twice.
+ *
+ * @param directory - package directory.
+ * @param relative - package-relative module path.
+ * @param seen - normalized paths already visited, shared across the package.
+ * @param out - accumulator receiving `{ file, text }` per readable file.
  */
-async function readHostSource(directory, manifestFacts) {
-  if (directory === undefined || manifestFacts.hostEntry === undefined) return undefined
-  const relative = manifestFacts.hostEntry
-  if (isAbsolute(relative) || relative.split(/[\\/]/).includes('..')) return undefined
-  const parts = []
+async function collectModuleSources(directory, relative, seen, out) {
+  if (typeof relative !== 'string' || relative === '') return
+  if (isAbsolute(relative) || relative.split(/[\\/]/).includes('..')) return
+  const key = relative.replace(/[\\/]+/g, '/')
+  if (seen.has(key)) return
+  seen.add(key)
+  let text
   try {
-    parts.push(await readBounded(join(directory, relative)))
+    text = await readBounded(join(directory, relative))
   } catch {
-    return undefined
+    return
   }
-  const seen = new Set([relative])
+  out.push({ file: key, text })
   let followed = 0
-  for (const match of parts[0].matchAll(RELATIVE_SPECIFIER)) {
-    if (followed >= 3) break
+  for (const match of text.matchAll(RELATIVE_SPECIFIER)) {
+    if (followed >= 3 || seen.size >= MAX_SOURCE_FILES) break
     const specifier = match[1]
     if (specifier.split(/[\\/]/).includes('..')) continue
     const candidates = extname(specifier) === ''
       ? [`${specifier}.js`, `${specifier}.mjs`, `${specifier}/index.js`]
       : [specifier]
     for (const candidate of candidates) {
-      if (seen.has(candidate)) break
-      seen.add(candidate)
-      try {
-        parts.push(await readBounded(join(directory, candidate)))
+      const before = out.length
+      await collectModuleSources(directory, candidate, seen, out)
+      if (out.length > before) {
         followed += 1
         break
-      } catch {
-        // Try the next extension; a missing import is not an error here.
       }
     }
   }
-  return parts.join('\n')
+}
+
+/**
+ * Read every Host module one package contributes: the `exports['.']`/`main`
+ * entry, plus the module behind each enabled row of its own bundle patch.
+ *
+ * A bundle manifest's main entry is often a thin composition root: the design
+ * workbench's `lib/index.js` declares tool DEFINITIONS while its patch inserts a
+ * separate `pkg/tool` row whose `lib/tool.js` performs the `ctx.tools.register`
+ * calls. Reading only the manifest entry therefore sees definitions but no
+ * registration (or nothing at all), which is exactly how a plugin with thirteen
+ * tools was filed as "工具名未映射". Every enabled patch row is resolved through
+ * `exports` (with a conventional-file fallback) and returned as its own source,
+ * so markers and tool-name literals meet in one classifier call without ever
+ * being lexed as a single concatenated file. Disabled rows are reported as
+ * evidence but not scanned: they contribute no capability while off.
+ *
+ * @param directory - package directory.
+ * @param manifestFacts - output of `parseManifestFacts`.
+ * @param packageName - package whose patch rows to follow.
+ * @returns `{ sources, modules, patchEntries }`; empty when nothing was readable.
+ */
+async function readHostSources(directory, manifestFacts, packageName) {
+  if (directory === undefined) return { sources: [], modules: [], patchEntries: [] }
+  const seen = new Set()
+  const collected = []
+  const modules = []
+  if (typeof manifestFacts.hostEntry === 'string') {
+    const before = collected.length
+    await collectModuleSources(directory, manifestFacts.hostEntry, seen, collected)
+    if (collected.length > before) {
+      modules.push({ name: '.', file: collected[before].file })
+    }
+  }
+  const patchEntries = []
+  if (typeof manifestFacts.bundlePatch === 'string') {
+    const patchRelative = manifestFacts.bundlePatch
+    if (!isAbsolute(patchRelative) && !patchRelative.split(/[\\/]/).includes('..')) {
+      let patchText
+      try {
+        patchText = await readBounded(join(directory, patchRelative))
+      } catch {
+        patchText = undefined
+      }
+      if (patchText !== undefined) {
+        for (const entry of parseBundlePatchEntries(patchText, packageName)) {
+          patchEntries.push(entry)
+          if (entry.disabled || entry.subpath === '.') continue
+          const candidates = []
+          const resolved = resolveSubpathExport(manifestFacts.exports, entry.subpath)
+          if (typeof resolved === 'string') candidates.push(resolved)
+          const rest = entry.subpath.slice(2)
+          candidates.push(`./lib/${rest}.js`, `./${rest}.js`, `./lib/${rest}/index.js`)
+          for (const candidate of candidates) {
+            const before = collected.length
+            await collectModuleSources(directory, candidate, seen, collected)
+            if (collected.length > before) {
+              modules.push({ name: entry.name, file: collected[before].file })
+              break
+            }
+          }
+        }
+      }
+    }
+  }
+  return {
+    sources: collected.map((item) => item.text),
+    modules,
+    patchEntries,
+  }
 }
 
 /** Package names present in the composed Web boot graph. */
@@ -566,14 +645,18 @@ async function buildRow(ctx, packageName, entries, context, errors) {
       // Installation-provided bundles have no profile manifest; that is normal.
     }
   }
-  const source = await readHostSource(directory, manifestFacts)
-  const markers = scanSourceMarkers(source)
+  const host = await readHostSources(directory, manifestFacts, packageName)
+  // Each module is scanned independently: concatenating them would let one
+  // file's lexer state hide the next file's registrations.
+  const sources = host.sources
+  const hostSourceAvailable = sources.length > 0
+  const markers = scanSourceMarkers(sources)
   // Candidate tool names from the registration call sites. They are checked
   // against the live registry before any switch claims it can hide them.
-  const toolCandidates = scanToolNames(source)
+  const toolCandidates = scanToolNames(sources)
   // Names built through a template literal cannot be read exactly; the literal
   // prefix can, and the registry turns it back into the real names.
-  const toolPrefixes = scanToolPrefixes(source)
+  const toolPrefixes = scanToolPrefixes(sources)
   const faces = context.typert.get(packageName) ?? { host: false, client: false }
   const graphMember = context.graph.has(packageName)
   const first = entries[0]
@@ -587,7 +670,7 @@ async function buildRow(ctx, packageName, entries, context, errors) {
     hasClient: manifestFacts.hasClient || faces.client || graphMember,
     inClientGraph: graphMember,
     hasBundle: manifestFacts.hasBundle,
-    hostSourceAvailable: source !== undefined,
+    hostSourceAvailable,
     agentTools: markers.tools,
     agentSkills: markers.skills,
     prompt: markers.prompt,
@@ -607,12 +690,12 @@ async function buildRow(ctx, packageName, entries, context, errors) {
   if (manifest === undefined) {
     reasons.push('读不到 package.json，本次只使用 Host 清单与源码证据')
   }
-  if (source === undefined) {
+  if (!hostSourceAvailable) {
     // Without the Host module we cannot see tool/skill registrations, so a
     // confident `once` or `global` would be misleading: say so and lower it.
     reasons.push('读不到 Host 源码（入口缺失或不可读），工具/skill 证据可能缺失，置信度已下调')
   }
-  const confidence = source === undefined ? Math.min(auto.confidence, 0.5) : auto.confidence
+  const confidence = hostSourceAvailable ? auto.confidence : Math.min(auto.confidence, 0.5)
   const manager = safeGet(ctx, 'pluginManager')
   const canToggle = loaded
     && typeof manager?.setPluginEnabled === 'function'
@@ -649,8 +732,13 @@ async function buildRow(ctx, packageName, entries, context, errors) {
       providers: markers.providers,
       toolCandidates,
       toolPrefixes,
+      // Which modules produced the evidence. A bundle's capability often lives
+      // outside exports['.'], so the UI could not otherwise explain why a
+      // package is targeted; entries with `disabled: true` were not scanned.
+      bundleModules: host.modules,
+      bundleRows: host.patchEntries,
       manifest: manifest !== undefined,
-      hostSource: source !== undefined,
+      hostSource: hostSourceAvailable,
     },
     auto: {
       kind: auto.kind,

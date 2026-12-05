@@ -51,6 +51,7 @@ Host 侧路由 `POST /api/plugin-drawers`（owner-only `/api` 通道）支持 `l
 
 - 枚举已装插件：优先 `pluginManager.listPlugins()`，缺失时退到 `configEditor.entries()`；只保留 profile 依赖与解析在 `<profile>/node_modules` 里的包，避免把安装目录里 200 多个内部行列进来。
 - 证据与分类：读取包 manifest、Host 入口源码里的 `ctx.tools.register` / `ctx.skills.register` 等标记（剥离注释与字符串后计数）、`dsh.client`、客户端启动图、Typert 反射；判定顺序见 `lib/classify.js`。分类可在 Host 侧用 `override` 覆盖并写进状态文件。
+- bundle 子行模块：`dsh.bundle.patch` 指向的 patch 里，本包 `insert:` 的每一行（`pkg`、`pkg/tool`、`pkg/skill`…）按 `exports` 解析到真实源文件并**逐个模块独立扫描**，与主入口证据合并（`evidence.bundleModules` / `evidence.bundleRows`；`disabled: true` 的行只报不扫）。很多工作台型插件的主入口只放工具定义，`ctx.tools.register` 在子行里，只扫主入口会把它们误判成「没有注册工具」。
 - 工具映射：源码里能读到名字的注册调用，与运行期 `tools.definitions()` 求交集；模板字符串拼出的名字用字面前缀反查。交集为空时 `tools.mapped === false`，页面把该行标成「暂不支持按会话关闭」并禁用开关。
 - 按会话隐藏：走 `agent.ctx.tools.restrict({ deny })` 并挂在 `agent.ctx.effect` 上，对**该会话的 agent** 同时收走 schema、查找与调用；每次打开页签/刷新都会按存下的选择重新应用一次。没有活跃 agent 时只保存选择（`status: 'stored'`），会话打开后生效。
 - 状态文件：插件目录旁的 `.state.json`（`DSH_PLUGIN_DRAWERS_STATE` 可重定向）。结构是 `overrides.<package> = { kind }` 与 `sessionSwitches.<sessionId>.<package> = false`；只有「关闭」会存，重新打开即删除该项。
@@ -84,13 +85,13 @@ powershell -ExecutionPolicy Bypass -File .\selftest.ps1
 
 ```powershell
 node --check client.js
-node --test test/client.smoke.mjs                    # 21 个客户端契约用例
+node --test test/client.smoke.mjs                    # 22 个客户端契约用例
 node --test test/classify.test.mjs test/host.smoke.mjs
 ```
 
 `test/client.smoke.mjs` 用假 Loader 和假 React 渲染整页，覆盖：只注册 `conversation.view`（旧的 `plugins.detail.section` 不再出现）；页头标题/副标题与官方页尺寸；只渲染 targeted 且映射行在前、中文标题排序；`row.icon` 画 `<img>`、缺失时画 SVG 占位；映射不到的行开关 disabled 且标签是「暂不支持按会话关闭」；开关调用 `toggleSession(name, next)`；页头会话摘要、空列表、加载、错误、刷新中禁用；源码里没有旧措辞、只 require `react`、没有硬编码颜色。
 
-`test/host.smoke.mjs` 用临时 profile 跑真实 `apply()` 与 Fetch 路由（覆盖分类、工具映射、会话开关往返、覆盖落盘、非法请求）；`verify/real-profile.mjs` 是只读的本机清单核对脚本：
+`test/host.smoke.mjs` 用临时 profile 跑真实 `apply()` 与 Fetch 路由（覆盖分类、工具映射、会话开关往返、覆盖落盘、非法请求，以及「主入口只有工具定义、注册在 bundle 子行」的回归用例）；`verify/real-profile.mjs` 是只读的本机清单核对脚本：
 
 ```powershell
 node .\verify\real-profile.mjs            # 默认 %USERPROFILE%\.dsh\profiles\desktop
