@@ -35,4 +35,4 @@
 
 关掉本卡核心行（房间与派活）后，`create_room` / `send_task` / `read_reply` / `report` 等工具消失，组长无法再派活；团队浮框仍能显示已有房间。关掉「会话插件开关」只影响对话页签「插件」，其它行与官方插件页不受影响。
 
-实现笔记见 `docs/INTERNALS.zh.md`；本地链接安装，版本见标题旁。
+实现笔记见 `docs/INTERNALS.zh.md`；npm 安装：`dsh plugin add dsh-xw-agents`（装群包会一并装下其余六个行包）。

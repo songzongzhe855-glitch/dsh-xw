@@ -28,7 +28,9 @@ dsh plugin add dsh-xw-screen
 
 也可以在 DSH 的 **插件 → 添加插件** 里填包名。装完在「插件」页里会看到 **曦薇 · 智能体团队** 一张卡，点开每项能力都有独立开关。
 
-**还没发 npm 时**（仓库已公开）：先 clone，再按本地目录安装——
+7 个包都已发布到 npm（`@0.1.0`），`dsh-xw-agents` 依赖其余六个，装群包时 npm 会一次把 7 个都装下来。只想要某一块能力时，也可以单独装对应的行包。
+
+开发版（从仓库直接装，改代码后不用等 npm）：
 
 ```bash
 git clone https://github.com/songzongzhe855-glitch/dsh-xw.git
