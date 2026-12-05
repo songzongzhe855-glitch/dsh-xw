@@ -19,7 +19,7 @@ DeepSeek Harness（DSH）的多代理团队插件族群。所有包都以 `dsh-x
 ## 安装
 
 ```bash
-# 整套团队（推荐）
+# 整套团队（推荐）：一次安装，7 个能力作为行向下分
 dsh plugin add dsh-xw-agents
 
 # 只要屏幕批处理
@@ -27,6 +27,13 @@ dsh plugin add dsh-xw-screen
 ```
 
 也可以在 DSH 的 **插件 → 添加插件** 里填包名。装完在「插件」页里会看到 **曦薇 · 智能体团队** 一张卡，点开每项能力都有独立开关。
+
+**还没发 npm 时**（仓库已公开）：先 clone，再按本地目录安装——
+
+```bash
+git clone https://github.com/songzongzhe855-glitch/dsh-xw.git
+dsh plugin add ./dsh-xw/packages/dsh-xw-agents
+```
 
 ## 运行时要求
 
@@ -37,16 +44,16 @@ dsh plugin add dsh-xw-screen
 
 ```
 packages/
-  dsh-xw-agents/    bundle patch + 房间/派活工具（本包也是唯一插入行的 bundle）
+  dsh-xw-agents/    bundle patch + 房间/派活工具（本包也是唯一插入全部行的群包）
   dsh-xw-fleet/     浮框客户端 + 家族图 Host 路由
   dsh-xw-team/      会话头衔客户端
   dsh-xw-plugins/   会话插件页 + 桌面仲裁器
   dsh-xw-doctor/    插件体检
   dsh-xw-usage/     用量记账
-  dsh-xw-screen/    屏幕批处理
+  dsh-xw-screen/    屏幕批处理（也可单独安装）
 ```
 
-每个包只以它自己的 `package.json` 为准；`dsh-xw-agents` 依赖其余五个包，由它的 patch 插入全部行。
+每个包只以它自己的 `package.json` 为准；`dsh-xw-agents` 依赖其余六个包，由它的 patch 插入全部七行。
 
 ## 许可
 
