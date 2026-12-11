@@ -1,5 +1,5 @@
 /**
- * Host half of dsh-xw-team.
+ * Host half of dsh-team-ui.
  *
  * Intentionally empty. Every capability this bundle adds is a Client-slot
  * registration; the Host row exists only so the Loader carries the package and

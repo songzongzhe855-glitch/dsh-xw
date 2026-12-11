@@ -1,5 +1,5 @@
 /**
- * dsh-xw-agents — rooms of peer agent SESSIONS for DeepSeek Harness.
+ * dsh-agent-org — rooms of peer agent SESSIONS for DeepSeek Harness.
  *
  * What this does NOT do: give a subagent a different model. DSH already offers
  * that (Settings -> Plugins -> Subagent -> "Allow agents to choose models for
@@ -16,22 +16,26 @@
  * top-level SESSION can — `ctx.agents.create()` honours `meta.cwd` and does not
  * derive it from a parent. Folder scoping therefore belongs to sessions.
  *
- * NOT YET: peers cannot message each other through this plugin. The kernel's
- * `send_message` only connects a direct parent and child, and peers are siblings.
- * The primitive that would carry it (`Agent.steer()` / `followup()`) has no
- * adjacency check, but the shared stream, fan-out and reply path are separate
- * work.
+ * PEER MESSAGING: current DSH builds authorize `send_message` by subagent TREE,
+ * not by parent/child adjacency: any resident member delivers to any other member
+ * of the same tree by the name `list_agents` shows. Native room members therefore
+ * talk to each other directly, with no dispatcher relay, and the member brief says
+ * so. The legacy `sessions` mode predates that: its members are separate ROOT
+ * trees, the kernel refuses cross-tree delivery, so those members can only report
+ * through the dispatcher.
  *
- * @module dsh-xw-agents
+ * @module dsh-agent-org
  */
 
 import z from '@deepseek-ai/schemastery'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path'
-import { ModelLeaseBusyError, ModelLeaseRegistry } from './model-lease.js'
+import { ModelLeaseBusyError, ModelLeaseRegistry, nestedLeaseDecision, parseProviderList, providerLeaseScope } from './model-lease.js'
 import {
+  MAX_ROOM_ROUNDS,
   memberDirectory,
   memberSessionId,
   parseRooms,
@@ -41,7 +45,7 @@ import {
 
 export { memberDirectory, memberSessionId, parseRooms, resolveRoom, serializeRooms }
 
-export const name = 'dsh-xw-agents'
+export const name = 'agent-org'
 
 /**
  * Services this plugin needs. `agents` is the Agent factory that creates member
@@ -122,7 +126,8 @@ function registryPath() {
 export const Config = z.object({
   rooms: live(z.string().default('[]')).description(
     'Room table as a JSON array. A room is a project whose members are peer SESSIONS, each with its own '
-    + 'folder and model. Each entry: id (required), name, description, root, coordinator, members[] '
+    + 'folder and model. Each entry: id (required), name, description, root, coordinator, host (member id or '
+    + '"leader"; default leader), rounds (max discussion rounds, default 1), members[] '
     + '(member: id required, name, dir, provider, model, reasoningEffort, maxTokens, approval, permission, brief).',
   ),
   groupRooms: live(z.boolean().default(false)).description(
@@ -140,6 +145,35 @@ export const Config = z.object({
   ),
   leaseWaitTimeoutMs: live(z.number().min(0).default(600000)).description(
     'How long one waiting leader may queue for a busy model key before the dispatch fails (default 10 minutes).',
+  ),
+  leaseInheritProviders: live(z.string().default('[]')).description(
+    'Providers whose key a DESCENDANT session may reuse while an ancestor holds it, as a JSON array '
+    + '(e.g. ["workbuddy"]) or a comma-separated list; "*" allows every provider. Empty (default) keeps strict '
+    + 'serialization: a nested dispatch on a key its ancestor holds is refused immediately instead of queueing '
+    + 'into a two-layer deadlock. Inheritance raises concurrency on that one key, so cache hits can drop and '
+    + 'rate limits bite harder; enable it per provider on purpose.',
+  ),
+  leaseConcurrentProviders: live(z.string().default('[]')).description(
+    'Providers the user explicitly opts into DIFFERENT-MODEL concurrency, as a JSON array or comma list '
+    + '(["workbuddy"]; "*" allows every provider). For a listed provider the lease becomes provider/model: '
+    + 'different models of that provider may run at once, while the SAME model still queues. Every other '
+    + 'provider stays locked at provider level. Default [] locks all subagent dispatch to one key at a time.',
+  ),
+  leaseExemptProviders: live(z.string().default('["deepseek-account"]')).description(
+    'Providers that need no lease at all, as a JSON array or comma list. deepseek-account is exempt by default: '
+    + 'its models are accounted separately, so several of them may run at the same time without throwing away the '
+    + 'official account context. "*" exempts every provider.',
+  ),
+  leaseExemptModels: live(z.string().default('[]')).description(
+    'Provider/model pairs that may run CONCURRENTLY even though their provider is leased, as a JSON array of '
+    + '"provider/model" entries or a comma list (e.g. ["workbuddy/hy4flash-free"]). Use this for a free model whose '
+    + 'context cache does not matter: the same model may then run several tasks at once. "*" exempts every model.',
+  ),
+  followOfficialSubagentModels: live(z.boolean().default(true)).description(
+    'Keep every Session\'s subagent model allowlist in sync with the official Settings -> Subagent -> model '
+    + 'selection. Before each subagent dispatch (and when a top-level Session starts) a stale session allowlist '
+    + 'is replaced with the current official selection, so models added or removed in Settings apply to running '
+    + 'Sessions without restarting them. Turn this off to manage the list by hand with subagent_policy.',
   ),
 })
 
@@ -319,6 +353,18 @@ const CREATE_ROOM_PARAMETERS = {
       description: 'Member id that acts as the room coordinator. It gets the room-level sidebar title '
         + 'and is marked as the lead; membership itself stays flat.',
     },
+    host: {
+      type: 'string',
+      description: 'Who speaks LAST in every discussion round and wraps the room up: a member id (or its display '
+        + 'name), or "leader" for the calling session. Defaults to "leader" — the creating model is the host, '
+        + 'because the user talks to it at the end. A host member is moved to the end of the speaking order.',
+    },
+    rounds: {
+      type: 'integer',
+      description: 'Maximum discussion rounds this room may run (default 1, at most ' + String(MAX_ROOM_ROUNDS) + '). '
+        + 'One round = every non-host member speaks in order, then the host speaks last. Room members are driven by '
+        + 'the `room_round` tool; after the last round the host wraps up for the user.',
+    },
     root: {
       type: 'string',
       description: 'Absolute room root directory, overriding the room table. Every member folder is created under it.',
@@ -349,6 +395,8 @@ const CREATE_ROOM_OUTPUT = {
   properties: {
     roomId: { type: 'string' },
     root: { type: 'string' },
+    host: { type: 'string', description: 'Who speaks last each round: a member id, or "leader".' },
+    rounds: { type: 'integer', description: 'Maximum discussion rounds this room may run.' },
     members: {
       type: 'array',
       items: {
@@ -415,6 +463,8 @@ const LIST_ROOMS_OUTPUT = {
           description: { type: 'string' },
           root: { type: 'string' },
           coordinator: { type: 'string' },
+          host: { type: 'string', description: 'Who speaks last each round: a member id, or "leader".' },
+          rounds: { type: 'integer', description: 'Maximum discussion rounds.' },
           leader: { type: 'string', description: 'Session that dispatched this room, when recorded.' },
           workspaceSessions: {
             type: 'integer',
@@ -499,7 +549,7 @@ function apply(ctx, config) {
       try {
         await applyRequestedPreset(agent)
       } catch (error) {
-        ctx.logger?.warn?.(`[dsh-xw-agents] preset selection failed: ${String(error)}`)
+        ctx.logger?.warn?.(`[dsh-agent-org] preset selection failed: ${String(error)}`)
       }
     })
   }
@@ -524,6 +574,8 @@ function apply(ctx, config) {
       liveRooms.set(roomId, {
         root: typeof room.root === 'string' ? room.root : undefined,
         leader: typeof room.leader === 'string' ? room.leader : undefined,
+        ...typeof room.host === 'string' && room.host !== '' ? { host: room.host } : {},
+        ...Number.isInteger(room.rounds) && room.rounds > 0 ? { rounds: room.rounds } : {},
         native: room.native === true,
         members: room.members
           .filter((member) => member !== null && typeof member === 'object'
@@ -628,7 +680,7 @@ function apply(ctx, config) {
    * @param leaderId - the dispatching session, or undefined when unknown.
    * @returns the contract text prepended to a brief.
    */
-  function memberPreamble({ roomId, memberId, sessionId, dir, leaderId, native }) {
+  function memberPreamble({ roomId, memberId, sessionId, dir, leaderId, host, rounds, native }) {
     return [
       '[agent-org] You are a FIRST-LEVEL member agent.',
       // The kernel classifies every unreparented session as a ROOT session, so the runtime
@@ -644,6 +696,12 @@ function apply(ctx, config) {
           + 'named below. Never take over the leader role.',
       `room=${roomId}; member=${memberId}; your session=${sessionId}; folder=${dir}`,
       `Your dispatcher is the leader session ${leaderId ?? '(unknown)'}. The report tool always reaches that dispatcher.`,
+      `Room discussion: at most ${String(rounds ?? 1)} round(s). The host `
+        + `${host === undefined || host === 'leader' ? 'is the leader session' : `is member "${host}"`}, which speaks `
+        + 'last in every round and wraps the discussion up for the user.',
+      'A message starting with "[房间讨论" is one round of that discussion. Answer it with your own substantive '
+        + 'contribution (view, conclusion, next step) in at most 200 Chinese characters; do not restate what others '
+        + 'said, and do not relay it — the dispatcher collects every member\'s answer and carries it into the next round.',
       'If a task message starts with a 工作项 id (for example "[工作项 task-3]"), claim it first with team_task_update '
         + '(action="claim", task_id=<id>), do the work, then mark it complete (action="complete") before you report. '
         + 'That shared board is what the fleet view shows as work items; skipping it hides your work from the org.',
@@ -655,7 +713,13 @@ function apply(ctx, config) {
         : 'Call report ONLY to (a) hand over a finished delivery, (b) raise a blocker, or (c) ask the dispatcher for a decision or '
           + 'an action only it can take. Never send acknowledgements, plans, or progress notes: each report costs a full turn on '
           + 'both sides and delivers nothing. Fix what you can by yourself, then report once, in at most 15 lines.',
-      'Do not message other agents directly and do not assume another room can hear you: if coordination is needed, report it and let your dispatcher route it.',
+      native === true
+        ? 'Your teammates run in the SAME subagent tree as you. Call list_agents to see their names, then message any '
+          + 'of them DIRECTLY with send_message({agent:"<name>", message:"..."}): a peer message reaches a working '
+          + 'teammate at its next step and wakes an idle one. Do not route peer coordination through the dispatcher — '
+          + 'reserve report for the handover, a blocker, or a decision only the dispatcher can take.'
+        : 'Peer members are separate root sessions in this room, so the kernel cannot deliver a message from you to '
+          + 'another member. If coordination with a peer is needed, report it and let your dispatcher route it.',
       'Work only inside your folder. The user may open your session and speak to you at any time.',
       'You CAN verify the running UI yourself with the official Computer Use tools: cua_driver_native__get_window_state '
         + '(accessibility tree plus screenshot), cua_driver_native__click and cua_driver_native__type_text. Chromium content '
@@ -780,6 +844,8 @@ function apply(ctx, config) {
       sessionId,
       dir,
       leaderId: parent.id,
+      host: room.host,
+      rounds: room.rounds,
       native: true,
     })
     const task = brief === undefined
@@ -1006,6 +1072,15 @@ function apply(ctx, config) {
             + `${member.approval === undefined ? '' : `, approval: ${member.approval}`}`
             + `${member.permission === undefined ? '' : `, permission: ${member.permission}`}`
             + `${member.titleState === undefined ? '' : `, title: ${member.titleState}`})`),
+          '',
+          `Discussion: host=${value.host ?? 'leader'} (speaks last each round), rounds=${String(value.rounds ?? 1)}.`,
+          (value.host ?? 'leader') === 'leader'
+            ? 'When the user sends a message, drive a round with room_round(room, message): it delivers to every member '
+              + 'in order (host last), waits for each turn to finish, and returns their answers. Call it once per round; '
+              + 'after the final round you are the host: wrap up for the user instead of calling it again.'
+            : `When the user sends a message, drive a round with room_round(room, message): it delivers to every member `
+              + `in order, and the host member "${String(value.host)}" speaks last and wraps up. Call it once per round; `
+              + 'after the final round relay the host member\'s closing answer to the user instead of calling it again.',
         ].join('\n'),
       }],
     },
@@ -1069,6 +1144,19 @@ function apply(ctx, config) {
           && typeof args.coordinator === 'string' && args.coordinator.trim().length > 0) {
           room = { ...room, coordinator: args.coordinator.trim() }
         }
+      }
+
+      // `host` and `rounds` may be supplied per call, exactly like `coordinator`.
+      // Re-parsing the whole room through the table parser keeps one validation path:
+      // a host that names nobody and a round count out of range fail here, not later.
+      const hostArg = typeof args.host === 'string' ? args.host.trim() : ''
+      const roundsArg = Number.isInteger(args.rounds) ? args.rounds : undefined
+      if (hostArg.length > 0 || roundsArg !== undefined) {
+        room = parseRooms(JSON.stringify([{
+          ...room,
+          ...hostArg.length > 0 ? { host: hostArg } : {},
+          ...roundsArg === undefined ? {} : { rounds: roundsArg },
+        }]))[0]
       }
 
       const modelOverrides = new Map()
@@ -1165,7 +1253,14 @@ function apply(ctx, config) {
       // its dispatcher from this registry — registering the room after the loop made the
       // very first report come back as "this session is not a first-level member of any
       // room". Members are appended one by one as their sessions exist.
-      liveRooms.set(room.id, { root, leader: parent.id, members: [], native: nativeReady })
+      liveRooms.set(room.id, {
+        root,
+        leader: parent.id,
+        ...room.host === undefined ? {} : { host: room.host },
+        ...room.rounds === undefined ? {} : { rounds: room.rounds },
+        members: [],
+        native: nativeReady,
+      })
       // A member's model is ITS OWN choice, not the leader's.
       //
       // Falling back to the parent's live selection would make "术业有专攻" vanish:
@@ -1442,6 +1537,8 @@ function apply(ctx, config) {
               sessionId,
               dir,
               leaderId: parent.id,
+              host: room.host,
+              rounds: room.rounds,
             })}\n\n${brief}`,
             Math.max(1000, observeDeadline - Date.now()),
           )
@@ -1472,6 +1569,8 @@ function apply(ctx, config) {
         // The dispatching session. Recorded so `report` never has to guess a target
         // and so the record survives a restart.
         leader: parent.id,
+        ...room.host === undefined ? {} : { host: room.host },
+        ...room.rounds === undefined ? {} : { rounds: room.rounds },
         native: nativeReady,
         members: members.map((entry) => ({
           id: entry.id,
@@ -1536,7 +1635,13 @@ function apply(ctx, config) {
         }
       }
 
-      return { roomId: room.id, root, members }
+      return {
+        roomId: room.id,
+        root,
+        host: room.host ?? 'leader',
+        rounds: room.rounds ?? 1,
+        members,
+      }
     },
   })
 
@@ -1586,6 +1691,8 @@ function apply(ctx, config) {
                 + `${room.root === undefined ? '' : ` @ ${room.root}`}`
                 + `${room.leader === undefined ? '' : ` — dispatched by ${room.leader}`}`
                 + `${room.coordinator === undefined ? '' : ` — coordinator ${room.coordinator}`}`
+                + `${room.host === undefined ? '' : ` — host ${room.host}`}`
+                + `${room.rounds === undefined ? '' : ` — rounds ${String(room.rounds)}`}`
               const body = room.members.map((member) => `  - ${member.id} (${member.status})`
                 + `${member.sessionId === undefined ? '' : ` -> ${member.sessionId}`}`
                 + `${member.provider !== undefined && member.model !== undefined
@@ -1622,6 +1729,8 @@ function apply(ctx, config) {
           ...room.description === undefined ? {} : { description: room.description },
           ...room.root === undefined ? {} : { root: room.root },
           ...room.coordinator === undefined ? {} : { coordinator: room.coordinator },
+          ...room.host === undefined ? {} : { host: room.host },
+          ...room.rounds === undefined ? {} : { rounds: room.rounds },
           members: room.members.map((member) => describeMember({
             id: member.id,
             name: member.name,
@@ -1642,6 +1751,8 @@ function apply(ctx, config) {
           ...workspaceSessions === undefined ? {} : { workspaceSessions },
           ...record.root === undefined ? {} : { root: record.root },
           ...record.leader === undefined ? {} : { leader: record.leader },
+          ...record.host === undefined ? {} : { host: record.host },
+          ...record.rounds === undefined ? {} : { rounds: record.rounds },
           members: record.members.map((member) => describeMember({
             id: member.id,
             dir: record.root === undefined ? '' : join(record.root, member.id),
@@ -1941,8 +2052,9 @@ function apply(ctx, config) {
    * Deliberately has NO target parameter. The recipient is derived from the room
    * registry (who dispatched this session), so "the report went to the wrong agent"
    * is not a failure mode a model can produce. A subagent does not need this: the
-   * kernel's own `send_message` already connects it to its parent and to nothing
-   * else.
+   * kernel's own `send_message` already connects it to its tree, and native room
+   * members use that channel for peer coordination. `report` is the dispatcher
+   * channel only.
    */
   const REPORT_PARAMETERS = {
     type: 'object',
@@ -2026,8 +2138,9 @@ function apply(ctx, config) {
       + 'The recipient is derived from the room registry, so a report cannot be addressed to the wrong session. '
       + 'The body lands in that dispatcher inbox and is pulled with collect_reports — it never appears as a user '
       + 'message — and the dispatcher is woken with one short notice. Send at most one short report per handover '
-      + 'and never an acknowledgement, plan, or progress note. First-level members use this instead of messaging other '
-      + 'agents directly; a subagent keeps using send_message to its parent.',
+      + 'and never an acknowledgement, plan, or progress note. This tool is not the peer chat channel: in a native '
+      + 'room members message each other directly with send_message, and a subagent keeps using send_message to its '
+      + 'parent.',
     parameters: REPORT_PARAMETERS,
     output: {
       schema: REPORT_OUTPUT,
@@ -2490,7 +2603,7 @@ function apply(ctx, config) {
         allowedModels: Array.isArray(current.allowedModels) ? current.allowedModels : [],
       }
     } catch (error) {
-      ctx.logger?.warn?.(`[dsh-xw-agents] subagentModelSelection.current failed: ${messageOf(error)}`)
+      ctx.logger?.warn?.(`[dsh-agent-org] subagentModelSelection.current failed: ${messageOf(error)}`)
       return undefined
     }
   }
@@ -2523,20 +2636,38 @@ function apply(ctx, config) {
 
   /** Backfill future top-level Sessions that start without a decision. */
   if (typeof ctx.on === 'function') {
-    ctx.on('agent/created', async (payload) => {
+    ctx.on('agent/created', (payload) => {
       const agent = payload?.agent
-      const session = agent?.session
-      if (session === undefined || typeof session.append !== 'function') return
-      if (session.header?.origin === 'subagent') return
-      if (recordedPolicy(session) !== undefined) return
-      const configured = configuredPolicy()
-      if (configured === undefined || !configured.enabled || configured.allowedModels.length === 0) return
-      try {
-        recordPolicy(session, configured.allowedModels.map((route) => ({ provider: route.provider, model: route.model })))
-      } catch (error) {
-        ctx.logger?.warn?.(`[dsh-xw-agents] 子代理模型策略回填失败：${messageOf(error)}`)
-      }
+      if (agent?.session?.header?.origin === 'subagent') return
+      syncOfficialPolicy(agent?.session)
     })
+  }
+
+  /** Whether two allowlists name the same routes (order-insensitive). */
+  function sameRouteList(left, right) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false
+    const routeKey = (route) => `${String(route?.provider ?? '')}/${String(route?.model ?? '')}`
+    const a = left.map(routeKey).sort()
+    const b = right.map(routeKey).sort()
+    return a.every((item, index) => item === b[index])
+  }
+
+  /** Follow the official subagent model selection on one Session. */
+  const followOfficialSubagentModels = readField(config, 'followOfficialSubagentModels') !== false
+  function syncOfficialPolicy(session) {
+    if (!followOfficialSubagentModels) return
+    if (session === undefined || typeof session.append !== 'function') return
+    const configured = configuredPolicy()
+    if (configured === undefined || !configured.enabled || configured.allowedModels.length === 0) return
+    const routes = configured.allowedModels.map((route) => ({ provider: route.provider, model: route.model }))
+    const recorded = recordedPolicy(session)
+    if (recorded !== undefined && sameRouteList(recorded, routes)) return
+    try {
+      session.append('subagent/model-selection-policy', { allowedModels: routes })
+      ctx.logger?.info?.(`[dsh-agent-org] 子代理模型白名单已跟随官方设置（${String(routes.length)} 条路由）`)
+    } catch (error) {
+      ctx.logger?.warn?.(`[dsh-agent-org] 跟随官方子代理模型设置失败：${messageOf(error)}`)
+    }
   }
 
   const POLICY_PARAMETERS = {
@@ -2645,6 +2776,381 @@ function apply(ctx, config) {
     },
   })
 
+  // ---------------------------------------------------------- room rounds
+
+  /**
+   * Per-room discussion state for `room_round`.
+   *
+   * Members only see their own conversation, so round N's prompt must carry round
+   * N-1's answers; the leader's context does not need to. State is per process and
+   * per room, and is reset when the user starts over.
+   */
+  const roomRuns = new Map()
+
+  /** Latest assistant text one agent produced after `fromSeq` (empty when none). */
+  function assistantTextSince(agent, fromSeq) {
+    let text = ''
+    try {
+      for (const event of agent.session.snapshotEvents(fromSeq, agent.session.seq)) {
+        if (event?.type !== 'assistant/message') continue
+        const content = event.data?.message?.content
+        if (!Array.isArray(content)) continue
+        const parts = content
+          .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+          .map((block) => block.text.trim())
+          .filter((part) => part !== '')
+        if (parts.length > 0) text = parts.join('\n')
+      }
+    } catch {
+      // An unreadable snapshot must not hide the turn outcome already observed.
+    }
+    return text
+  }
+
+  /**
+   * The event seq a member will append after: the live tail, or the persisted tail
+   * when the member is detached.
+   *
+   * A detached native member has no in-memory Agent, so its seq baseline must come
+   * from the session log; otherwise the round answer cannot be told apart from the
+   * opening brief that is already in the log.
+   */
+  async function memberBaselineSeq(sessionId) {
+    const live = ctx.agents.get(sessionId)
+    if (live !== undefined) return live.session.seq
+    const persistence = typeof ctx.get === 'function' ? ctx.get('sessionPersistence') : undefined
+    if (persistence === undefined || typeof persistence.open !== 'function') return 0
+    let handle
+    try {
+      handle = await persistence.open(sessionId, 'read')
+      const whole = await handle.read(0)
+      const events = Array.isArray(whole?.events) ? whole.events : []
+      const last = events[events.length - 1]
+      return Number.isFinite(last?.seq) ? last.seq : events.length
+    } catch {
+      return 0
+    } finally {
+      try {
+        await handle?.close?.()
+      } catch {
+        // A read handle that fails to close must not hide the events already read.
+      }
+    }
+  }
+
+  /** The assistant text and turn/end produced after one delivered room message. */
+  function roomTurnSnapshot(agent, baselineSeq, deliveredAt) {
+    let text = ''
+    let ended
+    try {
+      for (const event of agent.session.snapshotEvents(0, agent.session.seq)) {
+        const seq = Number.isFinite(event?.seq) ? event.seq : 0
+        const time = Number.isFinite(event?.time) ? event.time : 0
+        if (seq <= baselineSeq && time < deliveredAt) continue
+        if (event.type === 'assistant/message') {
+          const content = event.data?.message?.content
+          if (!Array.isArray(content)) continue
+          const parts = content
+            .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+            .map((block) => block.text.trim())
+            .filter((part) => part !== '')
+          if (parts.length > 0) text = parts.join('\n')
+        } else if (event.type === 'turn/end') {
+          ended = event
+        }
+      }
+    } catch {
+      // A snapshot that fails must not hide the turn outcome already observed.
+    }
+    return { text, ended }
+  }
+
+  /**
+   * Deliver one round message to one member and wait for that turn's answer.
+   *
+   * Two failures this handles, both seen live: a member still answering its opening
+   * brief (so it is not idle yet), and a member whose turn already ended and whose
+   * Agent is therefore detached (so `agents.get` answers undefined). Delivery always
+   * goes through the kernel transport first — it can resume a detached child; only a
+   * legacy standalone member falls back to resume + followup.
+   */
+  async function runRoomTurn({ parent, member, text, waitMs, signal }) {
+    const sessionId = member.sessionId
+    const readyDeadline = Date.now() + 30000
+    for (;;) {
+      const live = ctx.agents.get(sessionId)
+      if (live === undefined) break
+      if (typeof live.status !== 'string' || live.status !== 'running') break
+      if (Date.now() >= readyDeadline) break
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 200))
+    }
+    const baselineSeq = await memberBaselineSeq(sessionId)
+    const deliveredAt = Date.now()
+    let deliveryFailure
+    let agent = ctx.agents.get(sessionId)
+    const subagents = subagentService()
+    let native = false
+    if (subagents !== undefined && typeof subagents.sendMessage === 'function') {
+      try {
+        await subagents.sendMessage(parent, sessionId, [{ type: 'text', text }], { signal })
+        native = true
+      } catch (error) {
+        deliveryFailure = messageOf(error)
+      }
+    }
+    if (!native && deliveryFailure !== undefined) {
+      try {
+        if (agent === undefined) {
+          const presets = typeof ctx.get === 'function' ? ctx.get('agentPresets') : undefined
+          const handle = await ctx.agents.resume({
+            resumeSessionId: sessionId,
+            ...presets === undefined || typeof presets.mount !== 'function'
+              ? {}
+              : { setup: presetSetup(presets, undefined) },
+          })
+          agent = handle.agent
+        }
+        agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+        deliveryFailure = undefined
+      } catch (error) {
+        deliveryFailure = messageOf(error)
+      }
+    }
+    if (deliveryFailure !== undefined) return { status: `failed: ${deliveryFailure}`, text: '' }
+    // A detached child is resumed by the kernel: wait for its Agent to appear.
+    agent = await waitForAgent(sessionId, 20000)
+    if (agent === undefined) return { status: 'offline', text: '' }
+    const deadline = Date.now() + waitMs
+    let text2 = ''
+    let ended
+    while (Date.now() < deadline) {
+      const snapshot = roomTurnSnapshot(agent, baselineSeq, deliveredAt)
+      text2 = snapshot.text
+      ended = snapshot.ended
+      if (ended !== undefined) break
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 200))
+    }
+    const reason = ended?.data?.reason
+    const status = reason !== undefined
+      ? (reason.kind === 'completed' ? 'done' : `ended: ${String(reason.kind)}`)
+      : text2 !== ''
+        ? 'done (turn not closed in time)'
+        : 'running'
+    return { status, text: text2 }
+  }
+
+  /** Resolve one live room by id or display name, defaulting to the only one. */
+  async function liveRoomFor(requested) {
+    await registryReady
+    const entries = [...liveRooms.entries()].filter(([, record]) => Array.isArray(record.members) && record.members.length > 0)
+    const wanted = typeof requested === 'string' ? requested.trim() : ''
+    if (wanted === '') {
+      if (entries.length === 1) return { roomId: entries[0][0], record: entries[0][1] }
+      if (entries.length === 0) {
+        throw new Error('agent-org: no live room in this process — call create_room first (a config-only room has no sessions yet).')
+      }
+      const known = entries.map(([id]) => `"${id}"`).join(', ')
+      throw new Error(`agent-org: this process holds ${String(entries.length)} live rooms, so \`room\` is required. Known: ${known}`)
+    }
+    const byId = entries.find(([id]) => id.toLowerCase() === wanted.toLowerCase())
+    if (byId !== undefined) return { roomId: byId[0], record: byId[1] }
+    const configured = resolveRoom(currentRooms(), wanted)
+    if (configured !== undefined) {
+      const hit = entries.find(([id]) => id.toLowerCase() === configured.id.toLowerCase())
+      if (hit !== undefined) return { roomId: hit[0], record: hit[1] }
+    }
+    const known = entries.length === 0 ? '(none)' : entries.map(([id]) => `"${id}"`).join(', ')
+    throw new Error(`agent-org: unknown live room "${wanted}". Known live rooms: ${known}`)
+  }
+
+  /** Clip one member answer for the next round's prompt. */
+  function clipRoundText(text, limit) {
+    const value = typeof text === 'string' ? text.trim() : ''
+    return value.length <= limit ? value : `${value.slice(0, limit)}…`
+  }
+
+  const ROOM_ROUND_PARAMETERS = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      room: {
+        type: 'string',
+        description: 'Room id (or display name). May be omitted when this process holds exactly one live room.',
+      },
+      message: {
+        type: 'string',
+        description: 'What you (the host) say to the room this round: the user\'s message on round 1, then your own '
+          + 'contribution or steering for later rounds. Every member receives it together with the previous round\'s '
+          + 'answers; the host itself is not prompted.',
+      },
+      round: {
+        type: 'integer',
+        description: 'Explicit round number. Omit to advance to the next round automatically (1-based).',
+      },
+      members: {
+        type: 'string',
+        description: 'Optional comma-separated member ids that speak this round, in order. The host is always moved '
+          + 'to the end. Default: every member in room order.',
+      },
+      waitMs: {
+        type: 'integer',
+        description: 'How long to watch each member turn before reporting it as running. Default 120000, max 600000.',
+      },
+    },
+  }
+
+  const ROOM_ROUND_OUTPUT = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['room', 'round', 'rounds', 'host', 'replies'],
+    properties: {
+      room: { type: 'string' },
+      round: { type: 'integer', description: 'The round that just ran.' },
+      rounds: { type: 'integer', description: 'Maximum rounds this room allows.' },
+      host: { type: 'string', description: 'Who speaks last: a member id, or "leader".' },
+      replies: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['memberId', 'status'],
+          properties: {
+            memberId: { type: 'string' },
+            status: { type: 'string', description: 'done / running / failed / offline — the observed outcome.' },
+            text: { type: 'string', description: 'The member\'s answer for this round.' },
+          },
+        },
+      },
+    },
+  }
+
+  assertSchema(ROOM_ROUND_PARAMETERS, 'room_round.parameters')
+  assertSchema(ROOM_ROUND_OUTPUT, 'room_round.output')
+
+  ctx.tools.register({
+    name: 'room_round',
+    description: 'Drive ONE round of a room discussion. Every non-host member speaks in room order and the host '
+      + '(a member, or you — the creating session — by default) speaks last; each member receives your message plus '
+      + 'the previous round\'s answers, and this tool WAITS for every turn to finish before returning their answers. '
+      + 'Then you answer the room, and call it again for the next round until the room\'s round limit is reached. '
+      + 'After the final round: if the host is you (the default), wrap the discussion up for the user yourself; if '
+      + 'the host is a member, that member spoke last — relay its closing answer as the wrap-up.',
+    parameters: ROOM_ROUND_PARAMETERS,
+    output: {
+      schema: ROOM_ROUND_OUTPUT,
+      render: (_args, value) => [{
+        type: 'text',
+        text: [
+          `Room ${value.room} — round ${String(value.round)}/${String(value.rounds)}, host=${value.host}`,
+          ...value.replies.map((reply) => `- ${reply.memberId} (${reply.status}):`
+            + `${reply.text === undefined || reply.text === '' ? ' (no text)' : `\n${reply.text}`}`),
+          value.round < value.rounds
+            ? ''
+            : value.host === 'leader'
+              ? 'This was the last allowed round: do not call room_round again — wrap up for the user now.'
+              : `This was the last allowed round: host ${String(value.host)} spoke last — relay its closing answer as the wrap-up.`,
+        ].filter((line) => line !== '').join('\n'),
+      }],
+    },
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const parent = exec.agent
+      if (parent === undefined) throw new Error('room_round requires a calling agent')
+      const { roomId, record } = await liveRoomFor(args.room)
+      if (typeof record.leader === 'string' && record.leader !== parent.id) {
+        throw new Error(`agent-org: room "${roomId}" belongs to leader ${record.leader}, not to ${parent.id}. `
+          + 'Only the session that created the room can drive its rounds.')
+      }
+      const rounds = Number.isInteger(record.rounds) && record.rounds > 0 ? Math.min(record.rounds, MAX_ROOM_ROUNDS) : 1
+      const state = roomRuns.get(roomId) ?? { round: 0, task: '', lastMessages: [] }
+      const round = Number.isInteger(args.round) ? args.round : state.round + 1
+      if (round < 1) throw new Error('agent-org: `round` must be 1 or greater')
+      if (round > rounds) {
+        throw new Error(`agent-org: room "${roomId}" allows at most ${String(rounds)} round(s); round ${String(round)} `
+          + 'is not allowed. Do not call room_round again — wrap up for the user now.')
+      }
+      const message = typeof args.message === 'string' ? args.message.trim() : ''
+      const task = message !== '' ? message : state.task
+      if (task === '') {
+        throw new Error('agent-org: `message` is required on the first round (the user\'s message or your brief).')
+      }
+      const hostId = record.host === undefined || record.host === 'leader' ? undefined : record.host
+      const wanted = typeof args.members === 'string'
+        ? args.members.split(',').map((entry) => entry.trim()).filter((entry) => entry !== '')
+        : []
+      let order = record.members.map((member) => member.id)
+      if (wanted.length > 0) {
+        const known = new Set(order.map((id) => id.toLowerCase()))
+        for (const entry of wanted) {
+          if (!known.has(entry.toLowerCase())) {
+            throw new Error(`agent-org: \`members\` names "${entry}", but room "${roomId}" has no such member. Members: ${order.join(', ')}`)
+          }
+        }
+        order = order.filter((id) => wanted.some((entry) => entry.toLowerCase() === id.toLowerCase()))
+      }
+      // The host always speaks last, whether it is a member or the leader.
+      if (hostId !== undefined) {
+        order = [...order.filter((id) => id !== hostId), hostId]
+      }
+      // A promoted leader is also a member. It must not be prompted by its own
+      // room_round: it is the caller, and its speech is the reply it writes after
+      // this tool returns. Prompting it would start a second, nested turn and
+      // deadlock the round on its own answer.
+      if (hostId !== undefined) {
+        const hostMember = record.members.find((member) => member.id === hostId)
+        if (hostMember !== undefined && hostMember.sessionId === parent.id) {
+          order = order.filter((id) => id !== hostId)
+        }
+      }
+      const waitMs = Number.isInteger(args.waitMs) && args.waitMs > 0
+        ? Math.min(args.waitMs, 600000)
+        : 120000
+      const replies = []
+      for (const memberId of order) {
+        const member = record.members.find((entry) => entry.id === memberId)
+        if (member === undefined) continue
+        const lines = [
+          `[房间讨论 · ${roomId} · 第 ${String(round)}/${String(rounds)} 轮]`,
+          task,
+          round > 1 && state.lastMessages.length > 0
+            ? `上一轮大家的发言：\n${state.lastMessages.map((row) => `- ${row.memberId}: ${clipRoundText(row.text, 800)}`).join('\n')}`
+            : '',
+          `现在轮到你（${memberId}）发言：直接回答这条消息，给出你这一轮的实质观点/结论/下一步，最多 200 字。`,
+        ].filter((line) => line !== '')
+        const outcome = await runRoomTurn({
+          parent,
+          member,
+          text: lines.join('\n\n'),
+          waitMs,
+          signal: exec.signal,
+        })
+        replies.push({ memberId, status: outcome.status, text: outcome.text })
+      }
+      const spoken = replies.filter((reply) => reply.text !== '')
+      if (spoken.length === 0) {
+        // A round nobody answered must not burn the round budget: the usual cause is
+        // members still running their opening brief or a detached child that could not
+        // be woken, and both are fixable by retrying after the members are up.
+        throw new Error(`agent-org: round ${String(round)} produced no member answer, so it was NOT counted. `
+          + `Statuses: ${replies.map((reply) => `${reply.memberId}=${reply.status}`).join(', ')}. `
+          + 'Wait for the members (or wake them with send_task), then call room_round again with the same `round`.')
+      }
+      const nextState = {
+        round,
+        task,
+        lastMessages: spoken.map((reply) => ({ memberId: reply.memberId, text: reply.text })),
+      }
+      roomRuns.set(roomId, nextState)
+      return {
+        room: roomId,
+        round,
+        rounds,
+        host: record.host ?? 'leader',
+        replies,
+      }
+    },
+  })
+
   // ------------------------------------------------------- model key leases
 
   /**
@@ -2664,6 +3170,10 @@ function apply(ctx, config) {
       const value = Number(readField(config, 'leaseWaitTimeoutMs'))
       return Number.isFinite(value) && value >= 0 ? value : LEASE_DEFAULTS.waitTimeoutMs
     })(),
+    inheritProviders: parseProviderList(readField(config, 'leaseInheritProviders')),
+    concurrentProviders: parseProviderList(readField(config, 'leaseConcurrentProviders')),
+    exemptProviders: parseProviderList(readField(config, 'leaseExemptProviders')),
+    exemptModels: parseProviderList(readField(config, 'leaseExemptModels')),
   }
   const modelLeases = new ModelLeaseRegistry({
     scope: leaseConfig.scope,
@@ -2673,6 +3183,8 @@ function apply(ctx, config) {
   const pendingLeases = new Map()
   /** Child session id -> the lease it owns. */
   const childLeases = new Map()
+  /** Child session id -> parent session id, for per-provider lease inheritance. */
+  const sessionParents = new Map()
   /** One-shot notes for a leader's next tool result. */
   const leaseNotes = new Map()
 
@@ -2713,7 +3225,7 @@ function apply(ctx, config) {
     const lease = childLeases.get(childId)
     if (lease === undefined) return
     childLeases.delete(childId)
-    modelLeases.release(lease.owner, lease.provider, lease.model)
+    modelLeases.release(lease.owner, lease.provider, lease.model, lease.scope)
   }
 
   if (leaseConfig.enabled && typeof ctx.on === 'function') {
@@ -2721,8 +3233,54 @@ function apply(ctx, config) {
       if (exec?.name !== 'subagent' && exec?.name !== 'subagent_fork') return next()
       const owner = exec?.agent?.id
       if (typeof owner !== 'string' || owner === '') return next()
+      // Keep the caller's allowlist in step with the official model selection
+      // before the subagent tool checks it.
+      syncOfficialPolicy(exec?.agent?.session)
       const route = delegationRoute(exec)
       if (route === undefined) return next()
+      // Exemptions come first: a provider accounted separately (deepseek-account) or a
+      // single free model whose cache does not matter may run concurrently at once.
+      // Nothing is acquired, so nothing queues and nothing is released later.
+      if (leaseConfig.exemptProviders.includes('*') || leaseConfig.exemptProviders.includes(route.provider)) {
+        return next()
+      }
+      if (leaseConfig.exemptModels.includes('*')
+        || leaseConfig.exemptModels.includes(`${route.provider}/${route.model}`)) {
+        return next()
+      }
+      // Default policy: one key, one task — first come, first served. Only a
+      // provider the user explicitly opted into gets different-model concurrency;
+      // the SAME model is never dispatched twice at once.
+      const scope = providerLeaseScope(route.provider, leaseConfig.concurrentProviders, leaseConfig.scope)
+      const holder = modelLeases.holderOf(route.provider, route.model, scope)
+      const nested = nestedLeaseDecision({
+        owner,
+        holderOwner: holder?.owner,
+        holderModel: holder?.model,
+        model: route.model,
+        provider: route.provider,
+        parents: sessionParents,
+        inherited: leaseConfig.inheritProviders,
+      })
+      if (nested === 'refuse') {
+        const sameModel = typeof holder?.model === 'string' && holder.model === route.model
+        const message = sameModel
+          ? `模型 ${route.provider}/${route.model} 正被另一个会话（${holder.owner}）使用；同一模型不允许同时跑两份。`
+            + '本次派发已直接拒绝。可以：① 等那个任务全部结束再派（排队）；② 换一个模型再派；③ 向用户申请仲裁。'
+          : `模型密钥 ${route.provider} 正被上级会话（${holder.owner}）持有，而该 provider 没有开启父子继承。`
+            + '本次派发已直接拒绝。可以：① 换一个模型/等当前任务结束；② 由用户把该 provider 加进 '
+            + 'leaseInheritProviders 后重试；③ 向用户申请仲裁。'
+        ctx.logger?.warn?.(`[dsh-agent-org] ${message}`)
+        return leaseBusyResult(new ModelLeaseBusyError(message, { key: holder.key, holder: { ...holder } }))
+      }
+      if (nested === 'inherit') {
+        noteLease(
+          owner,
+          `[模型租约] ${route.provider}/${route.model} 的上游密钥由上级会话 ${holder.owner} 持有，`
+            + '已按 leaseInheritProviders 直接继承（不同模型），本次派发不排队。',
+        )
+        return await next()
+      }
       const startedAt = Date.now()
       let lease
       try {
@@ -2730,19 +3288,21 @@ function apply(ctx, config) {
           provider: route.provider,
           model: route.model,
           owner,
+          scope,
           signal: exec.signal,
         })
       } catch (error) {
         if (error instanceof ModelLeaseBusyError) {
-          ctx.logger?.warn?.(`[dsh-xw-agents] 模型排队失败：${error.message}`)
-          return leaseBusyResult(error)
+          ctx.logger?.warn?.(`[dsh-agent-org] 模型排队失败：${error.message}`)
+          const advice = `${error.message}\n可以：① 继续排队等当前任务全部结束；② 换一个模型再派；③ 向用户申请仲裁。`
+          return leaseBusyResult(new ModelLeaseBusyError(advice, { key: error.key, holder: error.holder }))
         }
         if (error !== null && typeof error === 'object' && error.name === 'AbortError') {
           return leaseBusyResult(new ModelLeaseBusyError('模型排队已取消。', { key: route.provider }))
         }
         throw error
       }
-      const pending = { owner, provider: route.provider, model: route.model, key: lease.key, bound: false }
+      const pending = { owner, provider: route.provider, model: route.model, key: lease.key, scope: lease.scope ?? scope, bound: false }
       const queue = pendingLeases.get(owner) ?? []
       queue.push(pending)
       pendingLeases.set(owner, queue)
@@ -2757,14 +3317,14 @@ function apply(ctx, config) {
         const result = await next()
         const waitedMs = Date.now() - startedAt
         if (waitedMs >= 500) {
-          noteLease(owner, `[模型排队] ${route.provider} 的密钥正被另一个 leader 使用，等了约 ${String(Math.round(waitedMs / 1000))} 秒后才派发子代理；它空闲后密钥会自动释放。`)
+          noteLease(owner, `[模型排队] ${route.provider}/${route.model} 正被另一个会话使用，等了约 ${String(Math.round(waitedMs / 1000))} 秒后才轮到；先到的任务结束后会自动释放。`)
         }
         dropPending()
-        if (!pending.bound) modelLeases.release(owner, route.provider, route.model)
+        if (!pending.bound) modelLeases.release(owner, route.provider, route.model, pending.scope)
         return result
       } catch (error) {
         dropPending()
-        if (!pending.bound) modelLeases.release(owner, route.provider, route.model)
+        if (!pending.bound) modelLeases.release(owner, route.provider, route.model, pending.scope)
         throw error
       }
     })
@@ -2772,7 +3332,8 @@ function apply(ctx, config) {
     ctx.on('agent/created', (payload) => {
       const child = payload?.agent
       const parentId = child?.session?.header?.parentSession
-      if (typeof parentId !== 'string') return
+      if (typeof parentId !== 'string' || parentId === '') return
+      if (typeof child.id === 'string') sessionParents.set(child.id, parentId)
       const queue = pendingLeases.get(parentId)
       if (queue === undefined || queue.length === 0) return
       const pending = queue.shift()
@@ -2789,7 +3350,11 @@ function apply(ctx, config) {
     ctx.on('agent/status', (payload) => {
       if (payload?.status === 'idle') releaseOnIdle(payload)
     })
-    ctx.on('agent/disposed', (payload) => releaseOnIdle(payload))
+    ctx.on('agent/disposed', (payload) => {
+      const id = payload?.agent?.id
+      if (typeof id === 'string') sessionParents.delete(id)
+      releaseOnIdle(payload)
+    })
 
     ctx.on('tools/post-execute', async (exec, result, next) => {
       const decision = await next()
@@ -2833,10 +3398,10 @@ function apply(ctx, config) {
 
   ctx.tools.register({
     name: 'model_lease',
-    description: 'Inspect or release the per-provider model-key leases. While one leader\'s subagent runs on a provider '
-      + 'key, another leader dispatching on that key queues (FIFO) instead of starting a second conversation on the same '
-      + 'key; the lease returns automatically when the child becomes idle. `release` is the manual unblock for a stuck '
-      + 'holder. Keys are provider-scoped unless the plugin is configured with leaseScope: "route".',
+    description: 'Inspect or release the per-provider model-key leases. Default policy: one key, one subagent task at a '
+      + 'time — first come, first served; a later dispatch queues until the current task fully ends, or switches to '
+      + 'another model, or asks the user. Only providers listed in leaseConcurrentProviders may run DIFFERENT models '
+      + 'at once; the SAME model never runs twice. `release` is the manual unblock for a stuck holder.',
     parameters: LEASE_PARAMETERS,
     output: {
       schema: LEASE_OUTPUT,
@@ -2874,11 +3439,305 @@ function apply(ctx, config) {
       return {
         message: [
           ...lines,
-          `本会话持有 ${String(mine.length)} 个租约。共享粒度：${leaseConfig.scope === 'route' ? 'provider/model' : 'provider 密钥'}。`,
+          leaseConfig.concurrentProviders.length === 0
+            ? `本会话持有 ${String(mine.length)} 个租约。共享粒度：${leaseConfig.scope === 'route' ? 'provider/model' : 'provider 密钥'}。`
+            : `本会话持有 ${String(mine.length)} 个租约。共享粒度：默认 ${leaseConfig.scope === 'route' ? 'provider/model' : 'provider 密钥'}；${leaseConfig.concurrentProviders.join('、')} 按 provider/model。`,
+          leaseConfig.concurrentProviders.length === 0
+            ? '多模型并发：关闭（所有 provider 一把锁，先到先得，后来者排队；同一模型永不并发）'
+            : `多模型并发：仅 ${leaseConfig.concurrentProviders.join('、')}（不同模型可并行，同一模型仍串行）`,
+          leaseConfig.inheritProviders.length === 0
+            ? '父子继承：关闭（严格串行；二级派发会被直接拒绝，不会排队死锁）'
+            : `父子继承：允许 ${leaseConfig.inheritProviders.join('、')}（该 provider 的子代理直接复用上级租约）`,
+          leaseConfig.exemptProviders.length === 0
+            ? '免租约 provider：无'
+            : `免租约 provider：${leaseConfig.exemptProviders.join('、')}（完全不做并发限制）`,
+          leaseConfig.exemptModels.length === 0
+            ? '免租约模型：无'
+            : `免租约模型：${leaseConfig.exemptModels.join('、')}（同一模型也可无限并发）`,
           ...leaseConfig.enabled ? [] : ['提示：模型密钥租约当前是关闭的（leaseEnabled: false）。'],
         ].join('\n'),
         leases: rows.map((row) => `${row.key} <- ${row.holder}`),
       }
+    },
+  })
+
+  // ---------------------------------------------- team control (user actions)
+
+  /** Best-effort one-line note to a session; never throws. */
+  async function noteToSession(sessionId, text) {
+    const target = ctx.agents.get(sessionId)
+    if (target === undefined) return 'offline (role is recorded in the room registry)'
+    try {
+      target.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+      return 'delivered'
+    } catch {
+      return 'delivery failed'
+    }
+  }
+
+  /** The live room a session belongs to, leader included. */
+  function roomRecordOf(sessionId) {
+    for (const [roomId, record] of liveRooms) {
+      if (record.leader === sessionId) return { roomId, record }
+      if (record.members.some((member) => member.sessionId === sessionId)) return { roomId, record }
+    }
+    return undefined
+  }
+
+  /**
+   * User-level team control, shared by the tool below and dsh-fleet-ui's panel.
+   *
+   * These are actions the USER takes on the team without asking the leader's model
+   * to plan them: replace the leader, add one more agent, dispatch a task straight
+   * to a member, or stop a runaway turn. All of them go through the kernel and the
+   * room registry, so the tree, completion notices, reports and the chat page stay
+   * consistent with what the user just did.
+   */
+  const teamControl = {
+    async promote({ room, member }) {
+      await registryReady
+      const wantedMember = typeof member === 'string' ? member.trim().toLowerCase() : ''
+      if (wantedMember === '') throw new Error('agent-org: promote needs a member id')
+      const explicit = typeof room === 'string' && room.trim() !== '' ? await liveRoomFor(room) : undefined
+      const candidates = explicit === undefined
+        ? [...liveRooms.entries()].filter(([, record]) => record.members.some((entry) => entry.id.toLowerCase() === wantedMember || entry.sessionId === member))
+        : [[explicit.roomId, explicit.record]]
+      if (candidates.length === 0) throw new Error(`agent-org: no live room has a member "${member}"`)
+      if (candidates.length > 1) throw new Error(`agent-org: member "${member}" exists in ${String(candidates.length)} rooms; pass \`room\``)
+      const [roomId, record] = candidates[0]
+      const target = record.members.find((entry) => entry.id.toLowerCase() === wantedMember || entry.sessionId === member)
+      if (target === undefined) throw new Error(`agent-org: room "${roomId}" has no member "${member}"`)
+      if (record.leader === target.sessionId) {
+        return { room: roomId, leader: target.sessionId, host: record.host ?? 'leader', already: true }
+      }
+      const previousLeader = record.leader
+      // Keep the old leader visible as a regular member: the fleet graph and the
+      // chat page build their roster from this list, and a session that silently
+      // disappears from the panel is worse than one labelled ex-leader.
+      if (typeof previousLeader === 'string' && !record.members.some((entry) => entry.sessionId === previousLeader)) {
+        let id = 'ex-leader'
+        for (let seq = 2; record.members.some((entry) => entry.id.toLowerCase() === id); seq += 1) id = `ex-leader-${String(seq)}`
+        record.members.push({ id, sessionId: previousLeader })
+      }
+      record.previousLeader = previousLeader
+      record.leader = target.sessionId
+      record.host = target.id
+      roomRuns.delete(roomId)
+      // If the promoted session is cold, the role note cannot be delivered now. It
+      // is stored on the registry and prepended to the next message the user sends
+      // this leader (chat page dispatch / team_admin dispatch), so the promoted
+      // model still learns it is the host instead of answering as a random member.
+      const others = record.members.filter((entry) => entry.sessionId !== target.sessionId).map((entry) => entry.id)
+      const note = `[agent-org] 用户已把房间 "${roomId}" 的组长换成你（${target.id}），之后用户会直接跟你对话。`
+        + '你是这个房间的主持人：需要成员发言时调用 room_round（你自己作为主持人不会被重复 prompt），'
+        + `成员 ${others.length === 0 ? '（暂无）' : others.join('、')} 会依次回答；最后一次由你收尾。不要向旧组长请示。`
+      record.roleNote = note
+      await saveRegistry()
+      let notified
+      const subagents = subagentService()
+      const oldSender = typeof previousLeader === 'string' ? ctx.agents.get(previousLeader) : undefined
+      if (subagents !== undefined && typeof subagents.sendMessage === 'function' && oldSender !== undefined && oldSender.id !== target.sessionId) {
+        try {
+          await subagents.sendMessage(oldSender, target.sessionId, [{ type: 'text', text: note }], { signal: new AbortController().signal })
+          delete record.roleNote
+          await saveRegistry()
+          notified = 'delivered through the old leader'
+        } catch {
+          notified = await noteToSession(target.sessionId, note)
+          if (notified === 'delivered') {
+            delete record.roleNote
+            await saveRegistry()
+          }
+        }
+      } else {
+        notified = await noteToSession(target.sessionId, note)
+        if (notified === 'delivered') {
+          delete record.roleNote
+          await saveRegistry()
+        }
+      }
+      return { room: roomId, leader: target.sessionId, host: target.id, previousLeader, notified }
+    },
+
+    async spawn({ parent, label, task, model, signal }) {
+      const parentId = typeof parent === 'string' ? parent.trim() : ''
+      if (parentId === '') throw new Error('agent-org: spawn needs the parent session id')
+      const parentAgent = ctx.agents.get(parentId)
+      if (parentAgent === undefined) throw new Error(`agent-org: parent ${parentId} is not live; open that session first`)
+      const subagents = subagentService()
+      if (subagents === undefined || typeof subagents.startActivation !== 'function') {
+        throw new Error('agent-org: this deployment has no kernel subagent service')
+      }
+      // The kernel's startActivation REQUIRES an AbortSignal (it calls
+      // signal.throwIfAborted on the startup path); a host button has no tool
+      // execution to borrow one from, so mint a never-aborted one here.
+      const abortSignal = signal ?? new AbortController().signal
+      const wantedLabel = typeof label === 'string' && label.trim() !== '' ? label.trim().slice(0, 40) : '新代理'
+      let name = wantedLabel.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '')
+      if (name === '') name = 'agent'
+      name = `${name.slice(0, 20)}-${randomUUID().slice(0, 4)}`
+      const childId = randomUUID()
+      const slash = typeof model === 'string' ? model.indexOf('/') : -1
+      const route = slash > 0 && slash < model.length - 1
+        ? { provider: model.slice(0, slash), model: model.slice(slash + 1) }
+        : undefined
+      const owner = roomRecordOf(parentId)
+      const body = typeof task === 'string' && task.trim() !== ''
+        ? task.trim()
+        : '你已被用户直接加入这个团队。先用一句话说明你负责什么，然后等待用户或组长派任务。不要调用工具。'
+      const preamble = `[agent-org] 你是在用户要求下直接加入团队的成员，不是组长派生的：父会话 ${parentId}。`
+        + '用户可以直接给你派任务；收到任务直接做，做完用 send_message 把结果发回父会话。'
+      await subagents.startActivation({
+        provider: 'spawn',
+        parent: parentAgent,
+        childId,
+        label: wantedLabel,
+        name,
+        cwd: parentAgent.session.header.cwd,
+        prompt: [{ type: 'text', text: `${preamble}\n\n${body}` }],
+        delivery: 'parent',
+        signal: abortSignal,
+        ...route === undefined ? {} : { agentOptions: route },
+      })
+      let roomId
+      if (owner !== undefined) {
+        owner.record.members.push({ id: name, sessionId: childId, ...route === undefined ? {} : { route: `${route.provider}/${route.model}` } })
+        roomId = owner.roomId
+        await saveRegistry()
+      }
+      return { childId, name, label: wantedLabel, roomId }
+    },
+
+    async dispatch({ target, text, signal }) {
+      const targetId = typeof target === 'string' ? target.trim() : ''
+      const body = typeof text === 'string' ? text.trim() : ''
+      if (targetId === '') throw new Error('agent-org: dispatch needs a target session id')
+      if (body === '') throw new Error('agent-org: dispatch needs a non-empty task')
+      const abortSignal = signal ?? new AbortController().signal
+      const subagents = subagentService()
+      const owner = roomRecordOf(targetId)
+      // A freshly promoted leader may still be cold and carry an undelivered role
+      // note. The user's first message is the natural carrier for it.
+      const roleNote = owner !== undefined && owner.record.leader === targetId && typeof owner.record.roleNote === 'string'
+        ? owner.record.roleNote
+        : ''
+      const payload = roleNote === '' ? body : `${roleNote}\n\n${body}`
+      if (subagents !== undefined && typeof subagents.sendMessage === 'function') {
+        // Any resident member of the tree may wake another member, so try the room's
+        // leader first and then every other recorded member: a promoted leader can be
+        // cold while the ex-leader (or a sibling) is still live.
+        const candidates = []
+        if (owner !== undefined) {
+          if (typeof owner.record.leader === 'string') candidates.push(owner.record.leader)
+          for (const member of owner.record.members) candidates.push(member.sessionId)
+        }
+        for (const senderId of candidates) {
+          if (typeof senderId !== 'string' || senderId === '' || senderId === targetId) continue
+          const sender = ctx.agents.get(senderId)
+          if (sender === undefined) continue
+          try {
+            const messageId = await subagents.sendMessage(sender, targetId, [{ type: 'text', text: payload }], { signal: abortSignal })
+            if (roleNote !== '' && owner !== undefined) {
+              delete owner.record.roleNote
+              await saveRegistry()
+            }
+            return { target: targetId, via: `kernel tree (from ${senderId})`, messageId }
+          } catch {
+            // Try the next candidate; the last failure is reported below.
+          }
+        }
+      }
+      const agent = ctx.agents.get(targetId)
+      if (agent === undefined) {
+        throw new Error(`agent-org: ${targetId} is not live and no live room member can wake it; open the room leader first`)
+      }
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: payload }], source: { kind: 'user' } }))
+      if (roleNote !== '' && owner !== undefined) {
+        delete owner.record.roleNote
+        await saveRegistry()
+      }
+      return { target: targetId, via: 'followup' }
+    },
+
+    async interrupt({ target }) {
+      const targetId = typeof target === 'string' ? target.trim() : ''
+      if (targetId === '') throw new Error('agent-org: interrupt needs a target session id')
+      const subagents = subagentService()
+      if (subagents === undefined || typeof subagents.interrupt !== 'function') {
+        throw new Error('agent-org: this deployment has no subagent interrupt API')
+      }
+      subagents.interrupt(targetId, { kind: 'user' })
+      return { target: targetId, interrupted: true }
+    },
+  }
+
+  try {
+    if (typeof ctx.provide === 'function') ctx.provide('agentOrg', teamControl)
+  } catch (error) {
+    ctx.logger?.warn?.(`[dsh-agent-org] agentOrg service unavailable: ${messageOf(error)}`)
+  }
+
+  const TEAM_ADMIN_PARAMETERS = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['action'],
+    properties: {
+      action: { type: 'string', enum: ['promote', 'spawn', 'dispatch', 'interrupt'] },
+      room: { type: 'string', description: 'Room id, for promote.' },
+      member: { type: 'string', description: 'Member id (or its session id), for promote.' },
+      parent: { type: 'string', description: 'Live parent session id the new agent starts under, for spawn.' },
+      label: { type: 'string', description: 'Display label of the new agent, for spawn.' },
+      task: { type: 'string', description: 'Initial task (spawn) or the task text (dispatch).' },
+      target: { type: 'string', description: 'Target session id, for dispatch/interrupt.' },
+      model: { type: 'string', description: 'Optional "provider/model" route for spawn.' },
+    },
+  }
+
+  const TEAM_ADMIN_OUTPUT = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['message'],
+    properties: { message: { type: 'string' } },
+  }
+
+  assertSchema(TEAM_ADMIN_PARAMETERS, 'team_admin.parameters')
+  assertSchema(TEAM_ADMIN_OUTPUT, 'team_admin.output')
+
+  ctx.tools.register({
+    name: 'team_admin',
+    description: 'User-level team control. promote: replace a room leader with one of its first-level members (the '
+      + 'promoted agent becomes the host and the user talks to it). spawn: start one more agent under a live parent, '
+      + 'inside the same room. dispatch: send a task straight to a member session without waking the leader. '
+      + 'interrupt: stop one agent\'s current turn. The GUI panel calls the same operations.',
+    parameters: TEAM_ADMIN_PARAMETERS,
+    output: {
+      schema: TEAM_ADMIN_OUTPUT,
+      render: (_args, value) => [{ type: 'text', text: value.message }],
+    },
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const signal = exec?.signal
+      const action = String(args.action ?? '')
+      if (action === 'promote') {
+        const result = await teamControl.promote({ room: args.room, member: args.member })
+        return { message: result.already === true
+          ? `组组长已经是 ${result.leader}（host=${result.host}），无需再换。`
+          : `已把 ${result.leader} 换成房间 ${result.room} 的组长（host=${result.host}，旧组长 ${result.previousLeader ?? '(未知)'}；通知：${result.notified}）。` }
+      }
+      if (action === 'spawn') {
+        const result = await teamControl.spawn({ parent: args.parent, label: args.label, task: args.task, model: args.model, signal })
+        return { message: `已在 ${args.parent} 下新开代理 ${result.label}（id=${result.name}，session=${result.childId}）`
+          + `${result.roomId === undefined ? '' : `，已加入房间 ${result.roomId}`}。` }
+      }
+      if (action === 'dispatch') {
+        const result = await teamControl.dispatch({ target: args.target, text: args.task, signal })
+        return { message: `已通过 ${result.via} 把任务发给 ${result.target}。` }
+      }
+      if (action === 'interrupt') {
+        const result = await teamControl.interrupt({ target: args.target })
+        return { message: `已请求中断 ${result.target} 的当前回合（不摘除树节点）。` }
+      }
+      throw new Error(`agent-org: unknown action "${action}"`)
     },
   })
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-xw-usage",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Per-agent token and context-cache accounting read from each session log, reported by the usage_report tool.",
   "license": "MIT",
   "author": "xiwei",

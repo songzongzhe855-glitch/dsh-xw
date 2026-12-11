@@ -1,5 +1,5 @@
 /**
- * dsh-xw-fleet — pure graph logic.
+ * dsh-fleet-ui — pure graph logic.
  *
  * Everything in this module is deterministic and free of Cordis, timers, and
  * filesystem access, so the whole data model of the 编队 view can be exercised
@@ -7,7 +7,7 @@
  *
  * Three inputs describe the fleet:
  *
- *   1. the room registry (`agent-org-rooms.json`, written by dsh-xw-agents) —
+ *   1. the room registry (`agent-org-rooms.json`, written by dsh-agent-org) —
  *      the ONLY place that links a room leader to its first-level members,
  *      because those members are independent root Sessions with no
  *      `parentSession`;
@@ -16,7 +16,7 @@
  *   3. per-session event summaries — tool calls and their results are the only
  *      record of who talked to whom.
  *
- * @module dsh-xw-fleet/lib/graph
+ * @module dsh-fleet-ui/lib/graph
  */
 
 /** File name of the room registry inside the DSH home directory. */
@@ -134,6 +134,8 @@ export function normalizeRooms(doc) {
       roomId,
       root: typeof record.root === 'string' ? record.root : undefined,
       leader: typeof record.leader === 'string' && ID_PATTERN.test(record.leader) ? record.leader : undefined,
+      host: typeof record.host === 'string' && record.host !== '' ? record.host : undefined,
+      rounds: Number.isInteger(record.rounds) && record.rounds > 0 ? record.rounds : undefined,
       members,
     })
   }

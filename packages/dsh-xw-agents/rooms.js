@@ -1,5 +1,5 @@
 /**
- * Room model for dsh-xw-agents.
+ * Room model for dsh-agent-org.
  *
  * A ROOM is one project or one task. Its MEMBERS are peers, not subagents: each
  * member is an ordinary top-level DSH Session with its own working directory and
@@ -18,14 +18,17 @@
  * way is what lets the offline suite cover every rejection message a hand-written
  * room table can produce.
  *
- * @module dsh-xw-agents/rooms
+ * @module dsh-agent-org/rooms
  */
 
 /** Fields a room may carry. */
-const ROOM_FIELDS = ['id', 'name', 'description', 'root', 'coordinator', 'preset']
+const ROOM_FIELDS = ['id', 'name', 'description', 'root', 'coordinator', 'host', 'preset']
 
 /** Fields a room member may carry. */
 const MEMBER_FIELDS = ['id', 'name', 'description', 'dir', 'provider', 'model', 'reasoningEffort', 'maxTokens', 'approval', 'permission', 'preset', 'providerName', 'persona', 'brief']
+
+/** Upper bound on discussion rounds one room may configure. */
+export const MAX_ROOM_ROUNDS = 20
 
 /** Upper bound on members per room, mirroring the Agent Teams roster ceiling. */
 export const MAX_ROOM_MEMBERS = 16
@@ -61,6 +64,9 @@ export const MAX_ROOM_MEMBERS = 16
  * @property {string} [description] - one line stating what this room is for.
  * @property {string} [root] - absolute room root directory, or a path relative to the workspace.
  * @property {string} [coordinator] - member id that aggregates; must name a member.
+ * @property {string} [host] - who speaks last in every round and wraps the discussion up: a member id,
+ *   or `"leader"` for the session that created the room (the default when absent).
+ * @property {number} [rounds] - maximum discussion rounds (1..MAX_ROOM_ROUNDS); absent means one round.
  * @property {string} [preset] - default agent preset (mode) for members that name none.
  * @property {RoomMember[]} members - the peers in this room.
  */
@@ -191,6 +197,33 @@ function parseRoom(entry, index) {
     const coordinators = room.members.filter((member) => member.id.toLowerCase() === room.coordinator.toLowerCase())
     if (coordinators.length !== 1) {
       throw new Error(`${at} ("${id}"): \`coordinator\` must name exactly one member; "${room.coordinator}" matches ${String(coordinators.length)}`)
+    }
+  }
+
+  // How many discussion rounds the room runs before the host wraps up. Absent means
+  // one round: a single pass through the members is the least surprising default.
+  const rounds = optionalPositiveInteger(entry, 'rounds', at)
+  if (rounds !== undefined) {
+    if (rounds > MAX_ROOM_ROUNDS) {
+      throw new Error(`${at} ("${id}"): \`rounds\` must be at most ${String(MAX_ROOM_ROUNDS)}`)
+    }
+    room.rounds = rounds
+  }
+
+  // Who speaks last and wraps the room up. `leader` (or an absent value) means the
+  // session that created the room — the model the user talks to at the end; naming a
+  // member makes that member the host and keeps it last in every round.
+  if (room.host !== undefined) {
+    if (room.host.toLowerCase() === 'leader') {
+      room.host = 'leader'
+    } else {
+      const hosts = room.members.filter((member) => member.id.toLowerCase() === room.host.toLowerCase()
+        || (member.name !== undefined && member.name.toLowerCase() === room.host.toLowerCase()))
+      if (hosts.length !== 1) {
+        throw new Error(`${at} ("${id}"): \`host\` must name exactly one member (or "leader"); `
+          + `"${room.host}" matches ${String(hosts.length)}`)
+      }
+      room.host = hosts[0].id
     }
   }
 

@@ -1,5 +1,5 @@
 /**
- * dsh-xw-doctor — Client half: a red dot with the problem count on the sidebar's
+ * dsh-plugin-doctor — Client half: a red dot with the problem count on the sidebar's
  * Plugins entry.
  *
  * The seat is `sidebar.panellist`, the list slot in which every global panel cell is
@@ -13,11 +13,11 @@
  * (`webserver/index-inject`). Reading one global keeps the Client half free of a
  * Host Remote namespace, a subscription, and a loading state.
  *
- * @module dsh-xw-doctor/client
+ * @module dsh-plugin-doctor/client
  */
 
 window.__ModuleLoader__.load({
-  id: 'dsh-xw-doctor',
+  id: 'dsh-plugin-doctor',
   factory(require) {
     const React = require('react')
     const h = React.createElement

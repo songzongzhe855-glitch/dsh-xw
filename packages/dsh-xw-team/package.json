@@ -1,7 +1,7 @@
 {
   "name": "dsh-xw-team",
-  "version": "0.2.0",
-  "description": "Agent team chrome for a session: the leader pill in the title bar, a leader mark on the sidebar session row, and the team entry in the subagent footer.",
+  "version": "0.3.0",
+  "description": "Agent team chrome for a session: the leader pill in the title bar, a leader mark on the sidebar session row, the team entry in the subagent footer, and a 迁移 entry that creates a new-target-preset session and carries this context over through the official session-reference mention.",
   "license": "MIT",
   "author": "xiwei",
   "type": "module",

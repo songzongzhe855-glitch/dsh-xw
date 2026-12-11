@@ -1,5 +1,5 @@
 /**
- * Pure classification core for dsh-xw-plugins.
+ * Pure classification core for dsh-plugin-drawers.
  *
  * Nothing in this file touches the filesystem, a Host service, or a browser:
  * every export is a deterministic function of plain JSON facts. That is what
@@ -431,8 +431,19 @@ const MARKER_PATTERNS = Object.freeze({
   providers: /(?:registerProvider|registerProviderRoutes|registerAdapter|registerRoute|registerSearchProvider|registerFetchProvider|registerBackend|registerFlow)\s*\(/g,
 })
 
-/** A bare `systemPrompt` reference, used when the minified call shape defeats the pattern above. */
-const PROMPT_REF = /\bsystemPrompt\b/g
+/**
+ * A `systemPrompt` property access, used when the minified call shape defeats
+ * the pattern above.
+ *
+ * Deliberately narrower than a bare word match: this module's own source (and
+ * other classification/helper code) contains regex literals such as
+ * `/\bsystemPrompt\b/`, which are code after `stripNonCode` but would otherwise
+ * count as proof that the package writes the system prompt. Requiring a
+ * property access (`.section`, `[key]`) keeps regex literals and plain prose
+ * out; the canonical call shape and the `inject(['systemPrompt'])` declaration
+ * remain the primary evidence.
+ */
+const PROMPT_REF = /\bsystemPrompt\s*(?:\.|\[)/g
 
 /**
  * The exact `inject([`systemPrompt`])` declaration minified bundles use.
@@ -440,9 +451,25 @@ const PROMPT_REF = /\bsystemPrompt\b/g
  * String literals are stripped before the code scan (so prose cannot fake
  * evidence), but this one string is the whole proof that a package touches the
  * system prompt: `dsh-context` writes `e.inject([\`systemPrompt\`], …)` and then
- * calls `n.section(...)` on the resolved service.
+ * calls `n.section(...)` on the resolved service. The match is still filtered
+ * against comments: documentation that quotes the declaration (including this
+ * module's own comment) must not count.
  */
-const PROMPT_INJECT = /\[\s*["'`]systemPrompt["'`]\s*\]/
+const PROMPT_INJECT = /\[\s*["'`]systemPrompt["'`]\s*\]/g
+
+/**
+ * Whether one raw module carries a real (non-comment) `inject(['systemPrompt'])`
+ * declaration. Global regexes must be iterated, not probed with `.test`, or the
+ * previous module's match would leave `lastIndex` behind.
+ * @param raw - raw Host module source.
+ * @returns whether a non-comment inject declaration exists.
+ */
+function hasPromptInject(raw) {
+  for (const match of raw.matchAll(PROMPT_INJECT)) {
+    if (!inComment(raw, match.index)) return true
+  }
+  return false
+}
 
 /**
  * Count the capability registrations in one Host module's source.
@@ -471,7 +498,7 @@ export function scanSourceMarkers(source) {
     }
     PROMPT_REF.lastIndex = 0
     const referenced = (text.match(PROMPT_REF) ?? []).length > 0
-    if ((referenced || PROMPT_INJECT.test(rawText)) && counts.prompt === 0) promptByReference = true
+    if ((referenced || hasPromptInject(rawText)) && counts.prompt === 0) promptByReference = true
   }
   if (counts.prompt === 0 && promptByReference) counts.prompt = 1
   return counts
@@ -728,6 +755,161 @@ export function scanToolPrefixes(source) {
     }
   }
   return prefixes
+}
+
+/**
+ * Extract the `section` / `context` names a Host module registers on the
+ * system prompt.
+ *
+ * The names are string literals in the registration call, so the scan runs over
+ * RAW source — but only after `stripNonCode` proves the module really touches
+ * the system prompt (`systemPrompt.section(...)` or an `inject(['systemPrompt'])`
+ * declaration). That proof keeps prose in a README-like comment from minting
+ * names. Vendor code is minified and often aliases the service
+ * (`e.inject(['systemPrompt'], e => { const n = e.systemPrompt; n.section(...) })`),
+ * so a module that proved the injection may also contribute names through a
+ * bare `.section({ name: '…' })` / `.context({ name: '…' })` call.
+ *
+ * Names are presentation-only evidence: they never decide enablement. A plugin
+ * whose names are computed at run time simply yields fewer names, and the UI
+ * falls back to the contribution count.
+ *
+ * @param source - raw Host module source text, or an array of module texts for
+ *   one bundle.
+ * @returns `{ sections, contexts }` distinct names in source order.
+ */
+export function scanPromptNames(source) {
+  const sources = Array.isArray(source) ? source : [source]
+  const raws = sources.filter((item) => typeof item === 'string' && item !== '')
+  if (raws.length === 0) return { sections: [], contexts: [] }
+  const sections = []
+  const contexts = []
+  const add = (kind, name, raw, index) => {
+    if (typeof name !== 'string') return
+    const trimmed = name.trim()
+    if (trimmed === '' || trimmed.length > 120) return
+    if (inComment(raw, index)) return
+    const list = kind === 'context' ? contexts : sections
+    if (!list.includes(trimmed)) list.push(trimmed)
+  }
+  for (const raw of raws) {
+    const code = stripNonCode(raw)
+    if (code === '') continue
+    MARKER_PATTERNS.prompt.lastIndex = 0
+    const direct = MARKER_PATTERNS.prompt.test(code) || hasPromptInject(raw)
+    if (!direct) continue
+    // The canonical call shape names the service explicitly. The bounded
+    // bridge stays inside one object literal: `name` is the first field.
+    const explicit = /(?:ctx\s*\.\s*)?systemPrompt\s*\.\s*(section|context)\s*\(\s*\{[^}]{0,800}?name\s*:\s*['"`]([^'"`\r\n]{1,120})['"`]/g
+    for (const match of raw.matchAll(explicit)) add(match[1], match[2], raw, match.index)
+    // Minified aliases: the module proved the systemPrompt dependency, so a
+    // bare `.section({name})` / `.context({name})` literal belongs to it.
+    const aliased = /\.\s*(section|context)\s*\(\s*\{[^}]{0,800}?name\s*:\s*['"`]([^'"`\r\n]{1,120})['"`]/g
+    for (const match of raw.matchAll(aliased)) add(match[1], match[2], raw, match.index)
+  }
+  return { sections, contexts }
+}
+
+/**
+ * Classify one `text:` expression as statically empty, statically non-empty, or
+ * dynamic. Used only as a fallback hint: the Host checks the runtime assembly
+ * before treating a plugin as a real prompt source.
+ * @param expression - source text starting at the `text:` value.
+ * @returns `empty` / `nonEmpty` / `dynamic`.
+ */
+function promptTextKind(expression) {
+  let rest = String(expression ?? '').trimStart()
+  const arrow = rest.startsWith('(')
+    ? (() => {
+      const close = rest.indexOf(')')
+      if (close < 0) return undefined
+      const after = rest.slice(close + 1).trimStart()
+      return after.startsWith('=>') ? after.slice(2).trimStart() : undefined
+    })()
+    : (() => {
+      const match = /^[A-Za-z_$][\w$]*\s*=>\s*/.exec(rest)
+      if (match !== null) return rest.slice(match[0].length).trimStart()
+      if (rest.startsWith('function')) {
+        const brace = rest.indexOf('{')
+        return brace < 0 ? undefined : rest.slice(brace + 1).trimStart()
+      }
+      return undefined
+    })()
+  if (arrow !== undefined) rest = arrow
+  if (rest.startsWith('{')) {
+    const returned = /\breturn\s+([\s\S]*?)(?:;|\n|\})/.exec(rest)
+    return returned === null ? 'dynamic' : promptTextKind(returned[1])
+  }
+  if (rest.startsWith("'") || rest.startsWith('"')) {
+    let value = ''
+    for (let index = 1; index < rest.length; index += 1) {
+      const char = rest[index]
+      if (char === '\\') {
+        value += rest[index + 1] ?? ''
+        index += 1
+        continue
+      }
+      if (char === rest[0]) break
+      value += char
+    }
+    return value.trim() === '' ? 'empty' : 'nonEmpty'
+  }
+  if (rest.startsWith('`')) {
+    const end = rest.indexOf('`', 1)
+    const body = end < 0 ? rest.slice(1) : rest.slice(1, end)
+    if (body.includes('${')) return 'dynamic'
+    return body.trim() === '' ? 'empty' : 'nonEmpty'
+  }
+  return 'dynamic'
+}
+
+/**
+ * Collect static `text:` evidence from prompt registration sites.
+ *
+ * This answers "does the source PROVE any non-empty prompt text?", which is the
+ * missing half of `scanPromptNames`. A plugin such as dsh-context registers
+ * `prompt-prefix` / `prompt-suffix` sections whose text is
+ * `jd(Ad(config.promptPrefix))` with an empty default: the registration exists,
+ * but the actual contribution is an empty string. The Host therefore combines
+ * this static hint with the live `systemPrompt.assemble()` result; only a
+ * non-empty assembled text (or a statically non-empty literal when assembly is
+ * unavailable) makes a plugin a real prompt source.
+ *
+ * Dynamic expressions are counted as `dynamic` and never prove a contribution
+ * by themselves: they become "possible source" UI hints only.
+ *
+ * @param source - raw Host module source text, or an array of module texts.
+ * @returns `{ sites, empty, nonEmpty, dynamic }` counts.
+ */
+export function scanPromptTextEvidence(source) {
+  const sources = Array.isArray(source) ? source : [source]
+  const raws = sources.filter((item) => typeof item === 'string' && item !== '')
+  const result = { sites: 0, empty: 0, nonEmpty: 0, dynamic: 0 }
+  if (raws.length === 0) return result
+  for (const raw of raws) {
+    const code = stripNonCode(raw)
+    if (code === '') continue
+    MARKER_PATTERNS.prompt.lastIndex = 0
+    if (!MARKER_PATTERNS.prompt.test(code) && !hasPromptInject(raw)) continue
+    const sites = new Set()
+    // Explicit `systemPrompt.section/context({ ... })` and the minified alias
+    // `.section/.context({ ... })` in a module that proved the service.
+    const sitePattern = /(?:systemPrompt\s*\.\s*|\.\s*)(section|context)\s*\(\s*\{/g
+    for (const match of raw.matchAll(sitePattern)) {
+      if (sites.has(match.index) || inComment(raw, match.index)) continue
+      sites.add(match.index)
+      result.sites += 1
+      const window = raw.slice(match.index, match.index + 1600)
+      const textField = /\btext\s*:\s*/.exec(window)
+      if (textField === null) {
+        result.dynamic += 1
+        continue
+      }
+      const kind = promptTextKind(window.slice(textField.index + textField[0].length))
+      result[kind] += 1
+    }
+  }
+  return result
 }
 
 /**

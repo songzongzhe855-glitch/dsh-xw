@@ -1,7 +1,7 @@
 {
   "name": "dsh-xw-fleet",
-  "version": "0.2.0",
-  "description": "Floating team panel for a Xiwei room: lead -> first-level agents -> their subagents, one click to open any member session, with each row showing its agent mode.",
+  "version": "0.3.0",
+  "description": "Floating team panel for a Xiwei room: lead -> first-level agents -> their subagents, one click to open any member session, with each row showing its agent mode; a sidebar page lists the current tree's subagents newest-activity-first and can stop or delete finished ones.",
   "license": "MIT",
   "author": "xiwei",
   "type": "module",
@@ -21,6 +21,7 @@
     "index.js",
     "lib/cockpit.js",
     "lib/graph.js",
+    "lib/subagents.js",
     "locale/en.json",
     "locale/zh.json",
     "package.json"

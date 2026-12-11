@@ -1,9 +1,9 @@
 /**
- * dsh-xw-fleet — pure cockpit logic: the report inbox and the permission presets.
+ * dsh-fleet-ui — pure cockpit logic: the report inbox and the permission presets.
  *
  * Both features read data the Host owns and the browser must not invent:
  *
- *   1. the report inbox (`agent-org-reports.json`, written by dsh-xw-agents and
+ *   1. the report inbox (`agent-org-reports.json`, written by dsh-agent-org and
  *      drained by the leader's `collect_reports` tool) — read-only here, because
  *      clearing is the leader's business, not a viewer's;
  *   2. the deployment's permission presets (`permissionPresets.catalog()`), which
@@ -13,7 +13,7 @@
  * badge counts, the previews and the preset normalization are exercised by
  * `node test/cockpit.test.mjs` without booting a Harness.
  *
- * @module dsh-xw-fleet/lib/cockpit
+ * @module dsh-fleet-ui/lib/cockpit
  */
 
 /** File name of the report inbox inside the DSH home directory. */

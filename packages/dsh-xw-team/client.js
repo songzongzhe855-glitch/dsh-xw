@@ -1,9 +1,10 @@
 window.__ModuleLoader__.load({
-  id: 'dsh-xw-team',
+  id: 'dsh-team-ui',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
     const useState = React.useState;
+    const useEffect = React.useEffect;
 
     /**
      * THEME TOKENS ARE A CLOSED SET.
@@ -578,6 +579,358 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // ------------------------------------------------ session header: 模式迁移
+
+    /**
+     * Move one conversation into a NEW Session of another agent preset.
+     *
+     * The kernel locks a Session's preset after its first turn, so switching in
+     * place is impossible. The official replacement is session-reference: create
+     * the target-preset Session and send one user message containing a
+     * `dsh-session:` mention of the source; the Host inserts a bounded snapshot
+     * (user/assistant text only) and rewrites the mention to readable text. The
+     * source Session is untouched.
+     *
+     * Cache truth, worth saying in the UI: the new Session's first request is a
+     * brand-new prefix, so it cannot hit the old Session's cache; from the second
+     * turn on the prefix is stable and KV cache works normally. The snapshot is
+     * inserted once, not re-injected every turn.
+     */
+    const MIGRATE_BUTTON = {
+      alignItems: 'center',
+      background: 'transparent',
+      border: `1px solid ${C.border2}`,
+      borderRadius: '6px',
+      color: C.label2,
+      cursor: 'pointer',
+      display: 'inline-flex',
+      font: 'inherit',
+      fontSize: '12px',
+      gap: '4px',
+      lineHeight: '18px',
+      marginInlineEnd: '6px',
+      padding: '1px 8px',
+      whiteSpace: 'nowrap',
+    };
+
+    const MIGRATE_OVERLAY = {
+      alignItems: 'center',
+      background: 'rgba(0, 0, 0, 0.32)',
+      bottom: 0,
+      display: 'flex',
+      justifyContent: 'center',
+      left: 0,
+      position: 'fixed',
+      right: 0,
+      top: 0,
+      zIndex: 2000,
+    };
+
+    const MIGRATE_CARD = {
+      background: C.layer1,
+      border: `1px solid ${C.border}`,
+      borderRadius: '12px',
+      boxSizing: 'border-box',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '10px',
+      maxHeight: '76vh',
+      maxWidth: '460px',
+      overflow: 'auto',
+      padding: '16px',
+      width: 'calc(100vw - 32px)',
+    };
+
+    const MIGRATE_OPTION = {
+      background: 'transparent',
+      border: `1px solid ${C.border}`,
+      borderRadius: '8px',
+      color: C.label1,
+      cursor: 'pointer',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '2px',
+      font: 'inherit',
+      padding: '8px 10px',
+      textAlign: 'left',
+      width: '100%',
+    };
+
+    /** `dsh-session:` payload exactly as the Host's `encodeSessionReferenceUri` writes it. */
+    function encodeSessionUri(sessionId) {
+      const bytes = new TextEncoder().encode(JSON.stringify(String(sessionId)));
+      let binary = '';
+      for (let index = 0; index < bytes.length; index += 1) binary += String.fromCharCode(bytes[index]);
+      return `dsh-session:${btoa(binary).replace(/\+/gu, '-').replace(/\//gu, '_').replace(/=+$/u, '')}`;
+    }
+
+    /** One client-minted prompt identity; the Host persists it. */
+    function promptRequestId() {
+      try {
+        if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+      } catch {
+        // Fall back below: any unique string works as a request id.
+      }
+      return `team-migrate-${String(Date.now())}-${Math.random().toString(36).slice(2, 10)}`;
+    }
+
+    /** Installed by `apply` once the remote/sessions services are available. */
+    let migrateActions = null;
+
+    function MigrateButton(props) {
+      const sessionId = props.sessionId;
+      const [open, setOpen] = useState(false);
+      const [presets, setPresets] = useState(null);
+      const [loadError, setLoadError] = useState(null);
+      const [target, setTarget] = useState('');
+      const [busy, setBusy] = useState(false);
+      const [error, setError] = useState(null);
+
+      // Hook order stays fixed even when this renderer hands no session store.
+      let row;
+      try {
+        row = props.useSessions((state) => state.byId[sessionId]);
+      } catch {
+        row = undefined;
+      }
+      const currentPreset = typeof row?.projectionValues?.agentPreset === 'string'
+        ? row.projectionValues.agentPreset
+        : undefined;
+      const sourceTitle = typeof row?.title === 'string' && row.title !== ''
+        ? row.title
+        : (typeof row?.displayTitle === 'string' ? row.displayTitle : '当前会话');
+      const isChild = row?.origin === 'subagent';
+      const blank = row?.blank === true;
+
+      useEffect(() => {
+        if (!open || presets !== null) return undefined;
+        if (migrateActions === null) {
+          setLoadError('模式迁移服务还没有就绪（会话服务或远程接口不可用）');
+          setPresets([]);
+          return undefined;
+        }
+        let alive = true;
+        migrateActions.listPresets().then((result) => {
+          if (!alive) return;
+          if (result.ok !== true) {
+            setLoadError(result.error);
+            setPresets([]);
+            return;
+          }
+          setPresets(result.presets);
+          const first = result.presets.find((preset) => preset.broken === undefined && preset.id !== currentPreset);
+          if (first !== undefined) setTarget(first.id);
+        }).catch((reason) => {
+          if (!alive) return;
+          setLoadError(reason instanceof Error ? reason.message : String(reason));
+          setPresets([]);
+        });
+        return () => {
+          alive = false;
+        };
+      }, [open, presets, currentPreset]);
+
+      useEffect(() => {
+        if (!open) return undefined;
+        const onKey = (event) => {
+          if (event.key === 'Escape' && !busy) setOpen(false);
+        };
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+      }, [open, busy]);
+
+      // A child Session and an untouched blank Session have nothing to carry.
+      if (isChild || blank) return null;
+
+      const close = () => {
+        if (!busy) setOpen(false);
+      };
+      const options = Array.isArray(presets) ? presets.filter((preset) => preset.id !== currentPreset) : [];
+      const currentOption = Array.isArray(presets)
+        ? presets.find((preset) => preset.id === currentPreset)
+        : undefined;
+      const currentName = typeof currentOption?.name === 'string' && currentOption.name !== ''
+        ? currentOption.name
+        : currentPreset;
+      const submit = () => {
+        if (busy) return;
+        if (migrateActions === null) {
+          setError('模式迁移服务还没有就绪');
+          return;
+        }
+        if (target === '') {
+          setError('请先选择目标模式');
+          return;
+        }
+        const preset = options.find((item) => item.id === target);
+        setBusy(true);
+        setError(null);
+        let timeZone;
+        try {
+          timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        } catch {
+          timeZone = undefined;
+        }
+        migrateActions.start({
+          sourceSessionId: sessionId,
+          targetPreset: target,
+          presetName: typeof preset?.name === 'string' && preset.name !== '' ? preset.name : target,
+          cwd: typeof row?.cwd === 'string' ? row.cwd : undefined,
+          sourceTitle,
+          timeZone,
+        }).then((result) => {
+          if (result.ok !== true) {
+            setError(result.error);
+            return;
+          }
+          setOpen(false);
+        }).catch((reason) => {
+          setError(reason instanceof Error ? reason.message : String(reason));
+        }).finally(() => setBusy(false));
+      };
+
+      return h(
+        'span',
+        { style: { alignItems: 'center', display: 'inline-flex' } },
+        h('button', {
+          type: 'button',
+          onClick: () => {
+            setError(null);
+            setOpen(true);
+          },
+          title: '换模式：新建一个目标模式的会话，并把当前会话的上下文带过去（原会话不变）',
+          style: MIGRATE_BUTTON,
+        }, '迁移'),
+        open === true
+          ? h(
+            'div',
+            { style: MIGRATE_OVERLAY, onClick: close, role: 'presentation' },
+            h(
+              'div',
+              {
+                style: MIGRATE_CARD,
+                role: 'dialog',
+                'aria-modal': 'true',
+                'aria-label': '模式迁移',
+                onClick: (event) => event.stopPropagation(),
+              },
+              h(
+                'div',
+                { style: { alignItems: 'center', display: 'flex', justifyContent: 'space-between' } },
+                h('h2', { style: { color: C.label1, fontSize: '15px', fontWeight: 600, lineHeight: '22px', margin: 0 } }, '模式迁移'),
+                h('button', {
+                  type: 'button',
+                  onClick: close,
+                  disabled: busy,
+                  title: '关闭',
+                  'aria-label': '关闭',
+                  style: {
+                    background: 'transparent',
+                    border: 0,
+                    color: C.label2,
+                    cursor: busy ? 'default' : 'pointer',
+                    font: 'inherit',
+                    fontSize: '16px',
+                    lineHeight: '20px',
+                    padding: '0 4px',
+                  },
+                }, '×'),
+              ),
+              h('p', { style: { color: C.label2, fontSize: '12px', lineHeight: '18px', margin: 0 } },
+                `当前模式：${currentName ?? '未记录'}。迁移会新建一个目标模式的会话，`
+                + '把当前会话的上下文以官方会话引用带入；原会话保持原样。'),
+              loadError === null
+                ? null
+                : h('p', { style: { color: C.error, fontSize: '12px', lineHeight: '18px', margin: 0, whiteSpace: 'pre-wrap' } },
+                  String(loadError)),
+              presets === null
+                ? h('p', { style: { color: C.label2, fontSize: '12px', lineHeight: '18px', margin: 0 } }, '正在读取模式清单…')
+                : options.length === 0
+                  ? h('p', { style: { color: C.label2, fontSize: '12px', lineHeight: '18px', margin: 0 } }, '没有其他可用的模式。')
+                  : h(
+                    'div',
+                    { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                    h('span', { style: { color: C.label2, fontSize: '12px', lineHeight: '18px' } }, '目标模式'),
+                    ...options.map((preset) => {
+                      const selected = preset.id === target;
+                      const broken = typeof preset.broken === 'string' && preset.broken !== '';
+                      const label = typeof preset.name === 'string' && preset.name !== '' ? preset.name : preset.id;
+                      return h('button', {
+                        key: preset.id,
+                        type: 'button',
+                        disabled: busy || broken,
+                        onClick: () => {
+                          if (broken) return;
+                          setTarget(preset.id);
+                        },
+                        style: Object.assign({}, MIGRATE_OPTION, {
+                          border: `1px solid ${selected ? C.brand : C.border}`,
+                          cursor: broken || busy ? 'default' : 'pointer',
+                          opacity: broken ? 0.55 : 1,
+                        }),
+                      },
+                      h('span', { style: { alignItems: 'center', display: 'flex', gap: '6px' } },
+                        h('span', { style: { color: selected ? C.brand : C.label2, fontSize: '10px' } }, selected ? '●' : '○'),
+                        h('span', { style: { color: C.label1, fontSize: '13px', fontWeight: 500, lineHeight: '18px' } }, label),
+                        h('span', { style: { color: C.label2, fontSize: '11px' } }, preset.id)),
+                      typeof preset.description === 'string' && preset.description !== ''
+                        ? h('span', { style: { color: C.label2, fontSize: '11px', lineHeight: '16px' } }, preset.description)
+                        : null,
+                      broken
+                        ? h('span', { style: { color: C.error, fontSize: '11px', lineHeight: '16px' } }, `不可用：${preset.broken}`)
+                        : null);
+                    }),
+                  ),
+              h('p', { style: { color: C.label2, fontSize: '11px', lineHeight: '16px', margin: 0 } },
+                '缓存口径：新会话第一条消息是全新前缀，这一次不会命中旧会话的缓存；快照只插入一次，'
+                + '从第二条消息起前缀稳定，缓存正常命中。'),
+              error === null
+                ? null
+                : h('p', { style: { color: C.error, fontSize: '12px', lineHeight: '18px', margin: 0, whiteSpace: 'pre-wrap' } }, error),
+              h(
+                'div',
+                { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end' } },
+                h('button', {
+                  type: 'button',
+                  onClick: close,
+                  disabled: busy,
+                  style: {
+                    background: 'transparent',
+                    border: `1px solid ${C.border2}`,
+                    borderRadius: '6px',
+                    color: C.label1,
+                    cursor: busy ? 'default' : 'pointer',
+                    font: 'inherit',
+                    fontSize: '13px',
+                    lineHeight: '20px',
+                    padding: '4px 12px',
+                  },
+                }, '取消'),
+                h('button', {
+                  type: 'button',
+                  onClick: submit,
+                  disabled: busy || target === '',
+                  style: {
+                    background: C.brand,
+                    border: `1px solid ${C.brand}`,
+                    borderRadius: '6px',
+                    color: C.base,
+                    cursor: busy || target === '' ? 'default' : 'pointer',
+                    font: 'inherit',
+                    fontSize: '13px',
+                    fontWeight: 500,
+                    lineHeight: '20px',
+                    opacity: target === '' ? 0.6 : 1,
+                    padding: '4px 14px',
+                  },
+                }, busy ? '迁移中…' : '开始迁移'),
+              ),
+            ),
+          )
+          : null,
+      );
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
@@ -618,6 +971,96 @@ window.__ModuleLoader__.load({
             },
           };
         }));
+
+        // Mode migration: client-owned Session create + one mention-bearing prompt.
+        guard('migrate', () => ctx.inject(
+          ['sessions', 'remote', 'remote.session', 'remote.agentPresets', 'uiWorkspace'],
+          (scope) => {
+            migrateActions = {
+              /** Current preset roster; broken entries are kept so the UI can explain them. */
+              async listPresets() {
+                try {
+                  const result = await scope.remote.agentPresets.list();
+                  if (result === null || typeof result !== 'object') {
+                    return { ok: false, error: '模式清单没有返回结果' };
+                  }
+                  if (result.ok === false) {
+                    return { ok: false, error: String(result.error?.message ?? '读取模式清单失败') };
+                  }
+                  const presets = Array.isArray(result.value?.presets) ? result.value.presets : [];
+                  return { ok: true, presets };
+                } catch (error) {
+                  return { ok: false, error: error instanceof Error ? error.message : String(error) };
+                }
+              },
+              /**
+               * Create the target-preset Session, send the one mention-bearing
+               * prompt, name it, and open it. Throws nothing: a partial outcome
+               * names the Session that already exists.
+               */
+              async start(request) {
+                let sessionId;
+                try {
+                  sessionId = await scope.sessions.create({
+                    ...(typeof request.cwd === 'string' && request.cwd !== '' ? { cwd: request.cwd } : {}),
+                    agentPreset: request.targetPreset,
+                  });
+                } catch (error) {
+                  return {
+                    ok: false,
+                    error: `新建会话失败：${error instanceof Error ? error.message : String(error)}`,
+                  };
+                }
+                const text = `@[原会话](${encodeSessionUri(request.sourceSessionId)})\n\n`
+                  + '（上面是迁移前的会话快照，请接着它继续。）';
+                try {
+                  const sent = await scope.remote.session.prompt({
+                    requestId: promptRequestId(),
+                    sessionId,
+                    mode: 'queue',
+                    content: [{ type: 'text', text }],
+                    ...(typeof request.timeZone === 'string' && request.timeZone !== ''
+                      ? { clientTimeZone: request.timeZone }
+                      : {}),
+                  });
+                  if (sent === null || typeof sent !== 'object' || sent.ok === false) {
+                    return {
+                      ok: false,
+                      created: sessionId,
+                      error: `新会话已建好（${sessionId}），但首条消息没有发出去：`
+                        + String(sent?.error?.message ?? '未知错误'),
+                    };
+                  }
+                } catch (error) {
+                  return {
+                    ok: false,
+                    created: sessionId,
+                    error: `新会话已建好（${sessionId}），但首条消息没有发出去：`
+                      + (error instanceof Error ? error.message : String(error)),
+                  };
+                }
+                try {
+                  const title = `迁移 · ${String(request.sourceTitle ?? '').slice(0, 60)}`;
+                  await scope.remote.session.rename({ sessionId, title });
+                } catch {
+                  // A cosmetic title failure must not undo a successful migration.
+                }
+                try {
+                  scope.uiWorkspace.openSession(sessionId);
+                } catch {
+                  // The row is in the sidebar either way; navigation is a convenience.
+                }
+                return { ok: true, sessionId };
+              },
+            };
+          },
+        ));
+
+        // Header entry point: beside the title, next to the official preset label.
+        guard('migrate-slot', () => ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register(
+          { name: 'conversation.session.header.actions', id: 'team-migrate', order: 20 },
+          MigrateButton,
+        )));
 
         // Same cell id as the shipped entry, strictly lower priority: this shadows it.
         guard('model-options', () => ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register(

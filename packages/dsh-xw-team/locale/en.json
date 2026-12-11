@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session role badge",
-    "description": "Shows 「主管 · N 人」 in the conversation title bar, marks the leader on its sidebar session row, and adds the team entry to the subagent footer."
+    "description": "Shows 「主管 · N 人」 in the conversation title bar, marks the leader on its sidebar session row, adds the team entry to the subagent footer, and adds a 迁移 button beside the title that creates a Session of another agent preset and carries this context over through the official session-reference mention."
   }
 }

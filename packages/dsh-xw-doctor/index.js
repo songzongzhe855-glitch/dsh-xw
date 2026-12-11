@@ -1,5 +1,5 @@
 /**
- * dsh-xw-doctor — boot-time compatibility check for installed DSH plugins.
+ * dsh-plugin-doctor — boot-time compatibility check for installed DSH plugins.
  *
  * The problem this exists for: DSH ships, plugins lag. A plugin declares the kernel
  * surface it was built against (`engines.dsh`, `peerDependencies`), and when the host
@@ -29,14 +29,14 @@
  *     through `webserver/index-inject`, which the Client half paints as a red dot on
  *     the sidebar's Plugins entry. No RPC surface, no polling, no extra Host service.
  *
- * @module dsh-xw-doctor
+ * @module dsh-plugin-doctor
  */
 
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve as resolveAbsolute } from 'node:path'
 
-export const name = 'dsh-xw-doctor'
+export const name = 'plugin-doctor'
 
 /** `tools` registers the report tool; nothing else is required. */
 export const inject = ['tools']
@@ -706,7 +706,7 @@ function judge(packageName, resolved, context) {
  * Every Loader row id that can address one package.
  *
  * A profile patch disables a row by id, and that id is usually declared by the bundle's
- * OWN patch (`- id: plugin-doctor, name: dsh-xw-doctor`), not by the profile — so the
+ * OWN patch (`- id: plugin-doctor, name: dsh-plugin-doctor`), not by the profile — so the
  * package's patch is read to learn which id belongs to it. Without this the doctor would
  * count a plugin the user switched off, and would report its own row as enabled while it
  * is disabled.

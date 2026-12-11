@@ -1,4 +1,4 @@
-# dsh-xw-agents — 房间与三级代理
+# dsh-agent-org — 房间与三级代理
 
 给 DSH 加一层**派活与汇报**的结构：leader（会话）分派给**一级代理**（独立文件夹会话，
 用户可随时打开），一级代理干粗活用原生 `subagent` 拍**二级代理**。
@@ -101,11 +101,11 @@ inline 房间（模型现场给的成员列表）**故意不写回插件 config*
 ## 安装与迭代
 
 ```
-plugin_manager  action: install_bundle  target: D:/DSH插件/dsh-xw-agents
+plugin_manager  action: install_bundle  target: D:/DSH插件/dsh-agent-org
 ```
 
 Host 插件改完：`set_plugin include:agent-org enabled:false` → `true` 即重新导入，不用重启 App。
-客户端插件（`dsh-xw-team`）改完按 `Ctrl+R` 重载渲染进程。
+客户端插件（`dsh-team-ui`）改完按 `Ctrl+R` 重载渲染进程。
 
 ## 实测过的链路
 

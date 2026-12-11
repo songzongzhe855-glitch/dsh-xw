@@ -1,4 +1,4 @@
-# dsh-xw-fleet
+# dsh-fleet-ui
 
 Adds a **non-modal floating 「曦薇团队」 panel** pinned to the left edge, plus a
 pinnable sidebar page and a tiny 「团队·N」 badge on the room leader's own sidebar
@@ -13,7 +13,7 @@ close-then-reopen round trip. The 编队 tab stays dsh-context's.
 ```
 xiwei · D:\DSH插件
 ● 曦薇主管会话                          deepseek-flash (max)   646.6M · 100%   [编队]
-  ● 插件一·自主更新  dsh-xw-doctor   deepseek-flash (max)   33k · 3%       [编队]
+  ● 插件一·自主更新  dsh-plugin-doctor   deepseek-flash (max)   33k · 3%       [编队]
     ● 二级代理 …                        deepseek-flash (max)   —              [编队]
 ```
 
@@ -38,7 +38,7 @@ xiwei · D:\DSH插件
   name resolves in a fixed order: the `label` its dispatcher recorded
   (`subagentCatalog`, then the Session's own `subagent` projection), then — for a
   first-level member — its **member id**, never its Session title (a
-  `dsh-xw-agents` member's title is the preamble's first line, which says nothing
+  `dsh-agent-org` member's title is the preamble's first line, which says nothing
   about its role). A **second-level** row is always short: the dispatch
   `label`/`name` (`reviewer`, `agent-1`…), else the first 8 characters of its
   Session id + `…`; **never** a Session title / first prompt / description (those
@@ -159,7 +159,7 @@ records (never nodes or edges) and sets `truncated`.
 Beyond the read-only family tree the panel is also a small cockpit:
 
 * **Pending-report badges.** The Host half reads the leader's report inbox
-  (`agent-org-reports.json`, written by dsh-xw-agents and drained by
+  (`agent-org-reports.json`, written by dsh-agent-org and drained by
   `collect_reports`) and never writes it. Each agent card carries a `N` badge,
   coloured by the newest record's kind (done = green, ask = yellow,
   blocked = red); zero shows nothing.
@@ -178,6 +178,8 @@ Two more routes join the graph route, all on the same authenticated channel:
 ```
 GET/POST /api/fleet-ui/reports   { total, reports[], summary{ bySession, byMember }, warnings[] }
 POST     /api/fleet-ui/action    { action: 'set-permission', sessionId, preset } -> { ok, preset, current }
+GET      /api/fleet-ui/subagents ?root=<id>  -> { ok, rootId, counts{}, rows[], warnings[] }
+POST     /api/fleet-ui/subagents { action: 'stop'|'delete', sessionId, confirm? }
 ```
 
 A missing or corrupt inbox, or a layer without `permissionPresets`, degrades to
@@ -201,12 +203,14 @@ an empty result plus a visible warning — never a thrown error.
 
 ```
 index.js            Host half: /api/fleet-ui/graph (family + roster mode),
-                    event folding, edge building
-client.js           Client half: 「团队」tab + sidebar page + leader-row badge;
+                    event folding, edge building, /api/fleet-ui/subagents
+client.js           Client half: 「团队」tab + sidebar page + 群聊 page +
+                    子代理 page + leader-row badge;
                     the legacy fleet drawing is kept but registered nowhere
-                    fleet drawing component is kept but registered nowhere
 lib/graph.js        pure model: rooms → tree, root resolution, edges, truncation
 lib/cockpit.js      pure model: report inbox aggregation, preset normalization
+lib/subagents.js    pure model: subagent activity fold, newest-first ordering,
+                    stop/delete enable rules
 locale/zh.json      Chinese dictionary (also embedded in client.js)
 locale/en.json      English dictionary
 cordis.patch.yml    one Host row
@@ -216,6 +220,7 @@ test/graph.test.mjs the family-graph self-check
 test/cockpit.test.mjs   the report/preset self-check
 test/client.smoke.test.mjs the headless Client render check
 test/roster.test.mjs    the Host roster pipeline (rooms → leader → members → subs)
+test/subagents.test.mjs the subagent page: ordering + enable rules
 selftest.ps1        node --check for every source, then the tests
 ```
 
@@ -253,3 +258,77 @@ bundled runtime under `%USERPROFILE%\.dsh\dsh-runtimes\`. It runs
 normalization, root resolution, family collection, tree order, room folding,
 edge aggregation and truncation, wall-clock formatting, and the Host pipeline
 (`summarizeEvents` → `buildEdges`).
+
+## 房间群聊页（0.5.0）
+
+左侧栏新增「群聊」页（`sidebar.panellist` id `xiwei-room-chat`，对应 `main` 的 `key: xiwei-room-chat`）：
+
+- 一个房间像微信群一样读：**你发的消息在右边**（组长会话里的 user 消息），**每个代理的发言在左边**（带头像、名字、时间；主持人的气泡标「主持人」）。
+- 消息不是另存的副本：宿主半每次轮询把房间注册表里各个会话（组长 + 成员）的日志合并、按时间排序，所以显示的是真实会话记录。
+- 成员会话里「收到的任务」那条 user 消息不会被当成某人说的话展示，只显示代理自己的 assistant 文本。
+- 底部输入框把你说的话直接投给组长会话（等价于你在组长对话里打字）；组长不在线时报错，不会偷偷 resume 别人的会话。
+- 数据来自新路由 `/api/fleet-ui/room-chat`（GET 读、POST 发），2 秒轮询，页面隐藏时暂停。
+- 房间元数据（主持人 / 最多几轮）来自 dsh-agent-org 写的房间注册表。
+
+## 团队管理操作（0.6.x）
+
+浮框每行右侧的「管理」按钮打开**页面级居中小弹层**（半透明遮罩 + 居中卡片；Esc 或点遮罩关闭，不影响浮框本身）：
+
+- 标题写明「管理 · <成员名>」，操作按钮 36px 高、13px 字号；「升为组长 ×」是主操作（品牌色描边），「停止」单独放在「危险操作」区（错误色描边）。
+- 升为组长 / 停止都要在弹层里做一次明确确认；派任务 / 加代理是带字段标签的表单（任务内容必填），提交中按钮禁用并显示「执行中…」。
+- 成功 / 失败都留在弹层里显示（失败可重试）；成功后自动刷新名单，弹层停留在成功状态，点「完成」关闭。
+- 「管理」按钮的 pointerdown / click 都 `stopPropagation`，不会触发父行的「打开会话」。
+- 目标解析双保险：每个名单节点现在都带 `roomId`（组长 / 成员 / 二级代理）；万一旧数据缺失，客户端会按节点 id 在房间树里反查归属，再不行才报「没有房间归属」。
+- 这些操作走 `/api/fleet-ui/action` 的 `promote-agent` / `spawn-agent` / `dispatch-task` / `interrupt-agent`，最终落到 dsh-agent-org 的 `agentOrg` 服务，所以房间注册表和内核树始终一致。
+
+群聊页发送也改走 `agentOrg.dispatch`：组长掉线时可以通过房间里其他活着的成员唤醒它，并且会把「你已被升为组长」的角色说明放在下一条消息前面。
+
+## 子代理管理页（0.6.4）
+
+左侧栏新增「子代理」页（`sidebar.panellist` id `xiwei-subagents`，order 27，紧挨「群聊」；
+对应 `main` 的 `key: xiwei-subagents`）。它列**当前会话树里的全部子代理**，不另建目录。
+
+- **排序**：按「最后活动时间」从新到旧。这个时间是该子代理日志里最后一个事件的
+  `time`（`SessionEvent.time`），没有事件时退回 `header.createdAt`。**不能用**
+  `sessionPersistence.list()` 的 header：那只有 `createdAt` 和一个不透明 `revision`；
+  也不能用 UI 的 `updatedAt`，它折叠的是 `lastPromptAt`，只在 **user  authored**
+  消息时前进，被 `send_message` 唤醒的子代理永远不刷新。
+- **每行**：名字（`subagentCatalog` 的 label → `name` → 会话标题 → 短 id）、截短的 session id、
+  父会话 id、mode（`continuable` / `one-shot` / `external` / `unknown`）、状态
+  （`running` / `idle` / `detached` / `offline`）、最后活动时钟、最后一条可见消息
+  （`user/message` / `assistant/message` 的文本；没有则显示标题）。
+- **数据来源**：`GET /api/fleet-ui/subagents?root=<id>`。宿主半用
+  `subagents.listDescendants(root)` + `sessions` + `agents`（`status === 'running'`）+
+  `sessionPersistence`（`list`/`stat` 拿 header 与 `eventCount`）+ `sessionProjections`
+  的 `subagentCatalog`（label 权威来源）+ `sessionTitle`。当前会话 id 由页面传入
+  （取不到时退回最新的顶层会话）。20 秒轮询，页面隐藏时暂停。
+
+### 两个操作，以及内核限制（不是猜的）
+
+| 按钮 | 实际调用 | 结果 |
+| --- | --- | --- |
+| 停止 | `subagents.interrupt(id, { kind: 'user' })` | **只停当前回合**；子代理仍驻留、仍在目录里、仍可 `send_message` 续聊 |
+| 删除 | `dsh-session-delete` 的 `deleteSession(deps, id)` | 删**磁盘**日志 / 投影缓存 / 工作区归属；**活着的行一律禁用** |
+
+如实标注的三条内核事实：
+
+1. **没有单个 detach/delete API**。`agents` / `sessions` / `sessionPersistence` / `subagents`
+   四个服务都没有 delete/remove：能整棵树停的只有 `drainDescendants([root])`，它会**连整棵树拆掉**
+   并把该树的新准入阻塞（`DRAINING`）到 root 退出注册表，所以**没有**把它做成删除按钮。
+2. **目录是只追加日志**。父会话的 `subagentCatalog` 只会 append，释放子代理只是
+   `resident.delete`，从不会删掉那一行。所以删掉磁盘后，父会话目录里会留下一条
+   `diagnostic: unavailable` 的**残行，无法消除**（页面把它显示成 `detached` 并禁用删除）。
+3. 因此「删除」只在**不在活树里、且日志仍在**的行上可用；活行点击会得到
+   `409 fleet-ui/session-live` 和「先停止；内核没有单个 detach/delete API」的提示。
+
+删除依赖 `dsh-session-delete` 已安装：它是**运行时按需 import**（不写死成依赖，
+两个插件可以各自独立安装），缺失时返回 `503 fleet-ui/session-delete-missing` 并提示去装。
+
+### 实测（2026-12-12，GUI 真机）
+
+reload 后在活的主会话里打开「子代理」页：读到 `共 45 个 · 运行中 0 · 可删除 31`，
+行按最后活动从新到旧（01:13 → 01:04 → 00:58 → 前一日 23:31…），每行显示
+`continuable · detached · 时间 · 父 session` 与最后消息预览；已结束行的「停止/删除」
+可点、活行禁用。截图 `_shots/fleet-ui-subagents-2026-12-12.png`。未真实删除任何用户子代理。
+两个插件的职责不重叠：本插件只做列表与开关，删除逻辑完全复用对方注入式的
+`deleteSession(deps, id)`，不复制它的实现。

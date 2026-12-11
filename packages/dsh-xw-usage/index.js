@@ -1,5 +1,5 @@
 /**
- * dsh-xw-usage — 每个 agent 的 token/cache 记账，单独可查。
+ * dsh-usage-ledger — 每个 agent 的 token/cache 记账，单独可查。
  *
  * Why this exists: the official DeepSeek account does its context caching on content,
  * not per credential (api-docs: a hit requires the SAME prefix from token 0, and the
@@ -12,19 +12,19 @@
  * checkable instead of asserted. It owns no agents and no sessions, so it can be
  * reloaded at any time without disturbing running work.
  *
- * @module dsh-xw-usage
+ * @module dsh-usage-ledger
  */
 
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-export const name = 'dsh-xw-usage'
+export const name = 'usage-ledger'
 
 /** `tools` registers the report tool; the rest are read through `ctx.get`. */
 export const inject = ['tools']
 
-/** Where the room index lives (written by dsh-xw-agents). */
+/** Where the room index lives (written by dsh-agent-org). */
 function registryPath() {
   const profile = process.env.DSH_PROFILE_DIR
   const base = typeof profile === 'string' && profile.length > 0
@@ -122,7 +122,7 @@ const REPORT_PARAMETERS = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    room: { type: 'string', description: 'Room id from dsh-xw-agents; every member session is included.' },
+    room: { type: 'string', description: 'Room id from dsh-agent-org; every member session is included.' },
     sessions: {
       type: 'array',
       description: 'Explicit session ids to report instead of (or in addition to) a room.',
@@ -196,7 +196,7 @@ function apply(ctx) {
     name: 'usage_report',
     description: 'Report every agent\'s token and cache accounting separately, read from each Session\'s own log. '
       + 'Answers "is the cache counted per agent?" with numbers: requests, uncached input, cache-hit input and the '
-      + 'hit rate per session. Accepts a room id (members of a dsh-xw-agents room) or explicit session ids.',
+      + 'hit rate per session. Accepts a room id (members of a dsh-agent-org room) or explicit session ids.',
     parameters: REPORT_PARAMETERS,
     output: {
       schema: REPORT_OUTPUT,

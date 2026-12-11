@@ -1,8 +1,8 @@
 # Agent 编队 UI
 
-把「谁是指挥、谁在干活」画到 DSH 的四个位置上，并接管模型菜单底部的**智能体团队**入口。
+把「谁是指挥、谁在干活」画到 DSH 的四个位置上，接管模型菜单底部的**智能体团队**入口，并在会话标题栏加一个「迁移」入口换模式。
 
-## 四个位置
+## 五个位置
 
 | 槽位 | 单元 id | 效果 |
 |---|---|---|
@@ -10,6 +10,7 @@
 | `sidebar.session.row.leading` | `team-role-mark` | 侧边栏会话行前 16px：`主` / `员` 小方块 |
 | `conversation.input.model.options` | `agent-team` | 顶替官方开关：开关 + 人数 + 任务统计 + 花名册 |
 | `conversation.session.header.actions.subagent.footer` | `agent-team` | 顶替官方任务板：成员名册 + 任务板 |
+| `conversation.session.header.actions` | `team-migrate` | 标题旁「迁移」：新建目标模式的会话并带入当前上下文 |
 
 Host 半部分是空实现：不注册服务、不动任何工具 schema、不参与模型请求。
 
@@ -65,10 +66,23 @@ state.byId[id].projectionValues.agentTeam        // 列表行的 summary
 第一版自造了 `label-tertiary`、`bg-layer-4`、`border-secondary`、`static-neutral-0`。
 未知自定义属性让**整条声明失效**，结果是「主管」变成纯白药丸 + 白底白字。
 
+## 模式迁移（0.3.0）
+
+内核在会话首轮之后锁死 agent preset（`agentPresets.select` 抛 `agent-preset/locked`），fork 又会继承源 preset。所以「同一个会话里换模式」做不到，官方路线是**新建目标模式的会话 + 官方会话引用**：
+
+1. 点标题栏「迁移」，选一个目标模式（`remote.agentPresets.list()`，`broken` 的置灰并显示原因）。
+2. 客户端 `ctx.sessions.create({ cwd, agentPreset })` 建新会话（cwd 取自源会话）。
+3. 发**一条**用户消息：`@[原会话](dsh-session:<base64url id>)` + 一句「接着它继续」。官方 `dsh-session-reference` 的 pre-step 只解析 `source.kind === 'user'` 的直接消息，把 mention 改写成可读 `@原会话`，并插入一条有界的 `runtime-context` 快照；后续轮次不会再解析/重插。
+4. 重命名新会话为 `迁移 · 原标题`，并用 `ctx.uiWorkspace.openSession()` 打开它。原会话完全不动。
+
+**缓存口径**（写在弹窗里，不糊弄）：新会话第一条消息是全新前缀，这一次不会命中旧会话的缓存，这是迁移的必然成本；从第二条消息起快照位置固定、只追加，前缀稳定，KV cache 正常命中。不要承诺首轮复用源缓存。
+
+**边界**：子代理会话和不含任何消息的空会话不显示按钮；`rename` / `openSession` 失败不回滚迁移（行已在侧边栏）；新会话建好但首条消息被拒时，错误里会带上新会话 id，不会假装成功。
+
 ## 安装与迭代
 
 ```
-plugin_manager  action: install_bundle  target: D:/DSH插件/dsh-xw-team
+plugin_manager  action: install_bundle  target: D:/DSH插件/dsh-team-ui
 ```
 
 客户端插件不必重启 Host：改完 `client.js` 在窗口里按 `Ctrl+R` 重新加载渲染进程。
@@ -80,6 +94,7 @@ plugin_manager  action: install_bundle  target: D:/DSH插件/dsh-xw-team
 - ✅ 模型菜单：`启用智能体团队协作 41 人` + 开关，开关能写 `team/mode`
 - ✅ 编队面板 footer：`编队 · 1 名成员` + `○ roster-probe 可续` + `还没有共享任务`
 - ✅ 侧边栏 `主` 标记：给一个空闲会话打开编队后，它的行前面出现 `主`（测完已关回）
+- ✅ 模式迁移（0.3.0，2026-12-12）：源会话「记住数字42」→ 标题栏「迁移」→ 选 `minimal` →「开始迁移」→ 自动新建并打开「迁移 · 记住数字42」（极简模式），首条消息渲染为「引用会话 · 原会话」快照卡片，模型回答「已接续原会话…」；用量第 1 轮 `36.5K tok · 缓存命中 0%`，第 2 轮后 `73K tok · 缓存命中 50%`。截图 `_shots/team-ui-migrate-modal-2026-12-12.png`、`_shots/team-ui-migrate-result-2026-12-12.png`。
 
 ## 已知限制
 
@@ -93,7 +108,7 @@ plugin_manager  action: install_bundle  target: D:/DSH插件/dsh-xw-team
 
 ## 房间归属在界面上的四处体现
 
-`dsh-xw-agents` 建的房间（leader + 一级代理）不是原生概念，所以房间归属由四处一起表达：
+`dsh-agent-org` 建的房间（leader + 一级代理）不是原生概念，所以房间归属由四处一起表达：
 
 | 位置 | 内容 |
 |---|---|
@@ -104,7 +119,7 @@ plugin_manager  action: install_bundle  target: D:/DSH插件/dsh-xw-team
 
 ### 为什么侧边栏工作是"一房一行 + 色条"而不是"房间下挂成员"
 
-房间工作区现在**默认不建**（`dsh-xw-agents` 的 `groupRooms` 默认 false），下面这条实测结论就是原因：
+房间工作区现在**默认不建**（`dsh-agent-org` 的 `groupRooms` 默认 false），下面这条实测结论就是原因：
 
 1. Host 侧记账是**对的**：`workspaceRegistry.list()` 里房间工作区 `sessionIds.length === 2`，
    重启后仍然是 2；成员的 header `cwd` 也确实是房间根。

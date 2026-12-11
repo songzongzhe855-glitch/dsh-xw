@@ -1,5 +1,5 @@
 /**
- * dsh-xw-plugins — Client half.
+ * dsh-plugin-drawers — Client half.
  *
  * ONE seat: the conversation view tab `plugins` (`conversation.view`, order 40,
  * label 「插件」). It lists ONLY targeted plugins — the ones that change what the
@@ -19,7 +19,7 @@
  */
 
 window.__ModuleLoader__.load({
-  id: 'dsh-xw-plugins',
+  id: 'dsh-plugin-drawers',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -77,7 +77,7 @@ window.__ModuleLoader__.load({
             try {
               listener()
             } catch (error) {
-              console.warn('[dsh-xw-plugins] listener failed:', error)
+              console.warn('[dsh-plugin-drawers] listener failed:', error)
             }
           }
         },
@@ -124,6 +124,7 @@ window.__ModuleLoader__.load({
         busy: null,
         notice: null,
         sessionId: null,
+        strictConfirm: false,
       })
       let inflight = null
       let token = 0
@@ -545,6 +546,306 @@ window.__ModuleLoader__.load({
       return parts.join(' · ')
     }
 
+    // ------------------------------------------------- prompt-source guard
+
+    /** Plugin-level prompt-source switch (global; enabling records approval). */
+    function togglePrompt(plugin, enabled) {
+      return sessionPanel.withBusy(
+        `prompt:${plugin}`,
+        () => post({ action: 'prompt-toggle', plugin, enabled }),
+        (result) => result?.change?.message ?? (enabled ? '已开启，并记为已批准' : '已关闭'),
+      )
+    }
+
+    /** Two-step confirm for the explicit strict mode; no silent bulk change. */
+    function beginPromptStrict() {
+      sessionPanel.update({ strictConfirm: true, notice: null })
+    }
+
+    function cancelPromptStrict() {
+      sessionPanel.update({ strictConfirm: false })
+    }
+
+    function applyPromptStrict() {
+      return sessionPanel.withBusy(
+        'prompt:strict',
+        () => post({ action: 'prompt-apply-all', confirm: true }),
+        (result) => {
+          sessionPanel.update({ strictConfirm: false })
+          const results = Array.isArray(result?.change?.results) ? result.change.results : []
+          const failed = results.filter((item) => item.ok !== true)
+          if (failed.length === 0) return `已按严格模式关闭 ${results.length} 个提示词来源`
+          return `已关闭 ${results.length - failed.length} 个，${failed.length} 个未成功：${failed.slice(0, 3).map((item) => `${item.title ?? item.name}（${item.message}）`).join('；')}`
+        },
+      )
+    }
+
+    /** The status tag one prompt source shows. */
+    const PROMPT_STATUS = {
+      grandfathered: '历史保留',
+      approved: '已批准',
+      'approved-pending': '已批准（待重启生效）',
+      'auto-disabled': '已默认关',
+      'strict-disabled': '已按严格模式关',
+      'manual-disabled': '已手动关闭',
+      'pending-restart': '等待重启后关闭',
+      'already-disabled': '安装时已是关闭',
+      blocked: '无法通过接口关闭',
+      failed: '关闭失败',
+      overridden: '开关被覆盖',
+      present: '未处理',
+    }
+
+    /** Rows in the order a user needs them: problems first, then live policy. */
+    const PROMPT_ORDER = {
+      blocked: 0,
+      failed: 1,
+      overridden: 2,
+      'pending-restart': 3,
+      'auto-disabled': 4,
+      'strict-disabled': 5,
+      'manual-disabled': 6,
+      'already-disabled': 7,
+      'approved-pending': 8,
+      approved: 9,
+      grandfathered: 10,
+      present: 11,
+    }
+
+    /** One prompt-source card: title, contribution evidence, status, global switch. */
+    function PromptSourceCard(props) {
+      const source = props.source
+      const status = typeof source.status === 'string' ? source.status : 'present'
+      const statusLabel = PROMPT_STATUS[status] ?? status
+      const busy = props.busy === true
+      const prompt = source.prompt ?? {}
+      const count = typeof prompt.count === 'number' ? prompt.count : 0
+      const sections = Array.isArray(prompt.sections) ? prompt.sections : []
+      const contexts = Array.isArray(prompt.contexts) ? prompt.contexts : []
+      const names = [
+        sections.length === 0 ? '' : `section：${sections.join('、')}`,
+        contexts.length === 0 ? '' : `context：${contexts.join('、')}`,
+      ].filter((text) => text !== '').join(' · ')
+      const description = `改写系统提示 ${count} 处${names === '' ? '（未提取到 section/context 名称）' : ` · ${names}`}`
+      const blocked = source.canControl !== true
+      const diagnostic = source.record?.message
+        ?? (source.readOnlyReason === undefined ? undefined : `只读原因：${source.readOnlyReason}`)
+      const reason = blocked
+        ? (source.selfProtected === true ? '这是本插件自身或它所在的组合包，不能在这里关闭' : '当前无法通过官方接口开关这个插件')
+        : (props.busy ? '正在保存…' : (props.enabled ? '关闭后，下一次请求起这个插件不再贡献提示词，也不再提供工具/UI' : '开启后，下一次请求起重新贡献提示词/工具；会记为已批准'))
+
+      return h(
+        'li',
+        { 'data-prompt-source': source.name, style: { borderRadius: R.xl, margin: '0 -8px' } },
+        h(
+          'div',
+          { style: { alignItems: 'center', display: 'flex', gap: '14px', padding: '8px' } },
+          h(
+            'span',
+            {
+              style: {
+                alignItems: 'center',
+                border: `0.5px solid ${C.border3}`,
+                borderRadius: R.lg,
+                color: C.label2,
+                display: 'inline-flex',
+                flex: 'none',
+                height: '48px',
+                justifyContent: 'center',
+                width: '48px',
+              },
+            },
+            h(PluginGlyph),
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', flex: '1 1 auto', flexDirection: 'column', gap: '4px', minWidth: 0 } },
+            h(
+              'div',
+              { style: { alignItems: 'center', display: 'flex', flexWrap: 'wrap', gap: '8px', minWidth: 0 } },
+              h('span', {
+                style: {
+                  color: C.label1,
+                  fontSize: '14px',
+                  fontWeight: 500,
+                  lineHeight: '20px',
+                  maxWidth: '100%',
+                  minWidth: 0,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                },
+                title: String(source.title ?? source.name),
+              }, String(source.title ?? source.name)),
+              h(Tag, { brand: status === 'approved' || status === 'grandfathered' }, statusLabel),
+              source.official === true ? h(Tag, null, '官方') : null,
+              prompt.verification === 'runtime' ? h(Tag, null, '文本已核对') : null,
+            ),
+            h('p', {
+              style: {
+                color: C.label3,
+                display: '-webkit-box',
+                fontSize: '13px',
+                lineHeight: '18px',
+                margin: 0,
+                overflow: 'hidden',
+                WebkitBoxOrient: 'vertical',
+                WebkitLineClamp: 1,
+              },
+              title: `${source.name} · ${description}`,
+            }, description),
+            diagnostic === undefined
+              ? null
+              : h(Notice, { tone: status === 'blocked' || status === 'failed' ? 'error' : null }, diagnostic),
+          ),
+          h(Switch, {
+            checked: source.enabled === true,
+            disabled: busy || blocked,
+            label: `${source.enabled === true ? '关闭' : '开启'} ${source.title ?? source.name}（插件级）`,
+            title: reason,
+            onChange: (next) => props.onToggle(next),
+          }),
+        ),
+      )
+    }
+
+    /** One possible source: shown as a hint, never given a switch. */
+    function PromptPossibleCard(props) {
+      const source = props.source
+      const prompt = source.prompt ?? {}
+      const count = typeof prompt.count === 'number' ? prompt.count : 0
+      return h(
+        'li',
+        { 'data-prompt-possible': source.name, style: { borderRadius: R.xl, margin: '0 -8px' } },
+        h(
+          'div',
+          { style: { alignItems: 'center', display: 'flex', gap: '14px', padding: '8px' } },
+          h(PluginGlyph),
+          h(
+            'div',
+            { style: { display: 'flex', flex: '1 1 auto', flexDirection: 'column', gap: '4px', minWidth: 0 } },
+            h(
+              'div',
+              { style: { alignItems: 'center', display: 'flex', flexWrap: 'wrap', gap: '8px' } },
+              h('span', { style: { color: C.label1, fontSize: '14px', fontWeight: 500, lineHeight: '20px' } },
+                String(source.title ?? source.name)),
+              h(Tag, null, '可能来源'),
+              source.official === true ? h(Tag, null, '官方') : null,
+            ),
+            h('p', { style: { color: C.label3, fontSize: '12px', lineHeight: '18px', margin: 0 } },
+              `${count} 处提示词注册，但未证实非空文本；${String(source.reason ?? '不列入默认关清单')}`),
+          ),
+        ),
+      )
+    }
+
+    /** The global prompt-source section inside the same official page. */
+    function PromptSourcesSection(props) {
+      const payload = props.payload
+      const state = props.state
+      const policy = payload?.policy ?? null
+      const sources = Array.isArray(payload?.sources) ? payload.sources.slice() : []
+      const possible = Array.isArray(payload?.possible) ? payload.possible.slice() : []
+      if (policy === null) {
+        return h(
+          'section',
+          { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+          h('h2', { style: { color: C.label1, fontSize: '14px', fontWeight: 500, lineHeight: '22px', margin: 0 } }, '提示词来源'),
+          h(Notice, null, '正在初始化提示词来源清单…'),
+        )
+      }
+      sources.sort((left, right) => {
+        const leftRank = PROMPT_ORDER[left.status] ?? 99
+        const rightRank = PROMPT_ORDER[right.status] ?? 99
+        if (leftRank !== rightRank) return leftRank - rightRank
+        return String(left.title ?? left.name).localeCompare(String(right.title ?? right.name), 'zh-Hans-CN')
+      })
+      const busy = state.busy === 'prompt:strict'
+      const strictSources = policy.enabled ?? 0
+      return h(
+        'section',
+        { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+        h(
+          'div',
+          { style: { alignItems: 'baseline', display: 'flex', flexWrap: 'wrap', gap: '8px' } },
+          h('h2', { style: { color: C.label1, fontSize: '14px', fontWeight: 500, lineHeight: '22px', margin: 0 } }, '提示词来源'),
+          h('span', { style: { color: C.caption, fontSize: '14px', fontVariantNumeric: 'tabular-nums' } }, String(policy.total ?? 0)),
+          h('span', { style: { color: C.label3, fontSize: '12px', lineHeight: '18px' } },
+            `已启用 ${String(policy.enabled ?? 0)} · 历史保留 ${String(policy.grandfathered ?? 0)} · 已默认关 ${String(policy.autoDisabled ?? 0)}`
+            + ` · 已批准 ${String(policy.approved ?? 0)} · 待重启 ${String(policy.pendingRestart ?? 0)} · 无法处理 ${String(policy.blocked ?? 0)}`
+            + ` · 可能来源 ${String(policy.possible ?? 0)}`
+            + (Number(policy.selfProtected ?? 0) > 0
+              ? ` · 自身/所在组合包 ${String(policy.selfProtected)} 个（不在此控制）`
+              : '')),
+        ),
+        h('p', { style: { color: C.label2, fontSize: '12px', lineHeight: '18px', margin: 0 } },
+          '只把运行时文本非空的提示词贡献算作来源；注册了但文本为空的插件不算（例如默认空配置的上下文插件）。默认关：首次运行时已存在的会保留，之后新检测到的自动关闭；你在本页或官方插件页开启即视为批准，本插件不再自动关它。'),
+        (policy.textProbe?.available === false)
+          ? h(Notice, { tone: 'error' }, '运行时提示词装配暂不可用：动态文本只能列为「可能来源」，不会自动关；源码里静态非空文本的插件仍会列为来源。')
+          : null,
+        policy.firstRun === true
+          ? h(Notice, null, `首次初始化：已把当前 ${String(policy.grandfathered ?? 0)} 个提示词来源记为历史保留，本次没有自动关闭任何插件。`)
+          : null,
+        (policy.error ?? policy.lastError) === undefined
+          ? null
+          : h(Notice, { tone: 'error' }, String(policy.error ?? policy.lastError)),
+        policy.managerAvailable === false
+          ? h(Notice, { tone: 'error' }, '当前 Host 没有 pluginManager：只能查看清单，无法开关。')
+          : null,
+        h(
+          'div',
+          { style: { alignItems: 'center', display: 'flex', flexWrap: 'wrap', gap: '12px' } },
+          state.strictConfirm === true
+            ? h(
+              'div',
+              { style: { alignItems: 'center', display: 'flex', flexWrap: 'wrap', gap: '8px' } },
+              h('span', { style: { color: C.label2, fontSize: '12px', lineHeight: '18px' } },
+                `确认把当前启用的 ${String(strictSources)} 个提示词来源全部关闭（含历史保留）？`),
+              h(SecondaryButton, { onClick: props.onStrictConfirm, disabled: busy, title: '确认严格模式' },
+                busy ? '关闭中…' : '确认关闭'),
+              h(SecondaryButton, { onClick: props.onStrictCancel, disabled: busy, title: '取消' }, '取消'),
+            )
+            : h(SecondaryButton, {
+              onClick: props.onStrictBegin,
+              disabled: busy || strictSources === 0 || policy.managerAvailable === false,
+              title: '把现有提示词来源也按默认关处理（需要二次确认）',
+            }, '把现有提示词来源也按默认关处理'),
+        ),
+        sources.length === 0 && possible.length === 0
+          ? h(Notice, null, '没有检测到有非空文本贡献的系统提示词插件。')
+          : h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+            sources.length === 0
+              ? h(Notice, null, '没有已证实非空文本的提示词来源；下面列出的只是可能来源。')
+              : h(
+                'ul',
+                { style: { display: 'flex', flexDirection: 'column', gap: '2px', listStyle: 'none', margin: 0, padding: 0 } },
+                sources.map((source) => h(PromptSourceCard, {
+                  key: source.name,
+                  source,
+                  enabled: source.enabled === true,
+                  busy: state.busy === `prompt:${source.name}` || state.busy === 'prompt:strict',
+                  onToggle: (next) => props.onToggle(source.name, next),
+                })),
+              ),
+            possible.length === 0
+              ? null
+              : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                h('h3', { style: { color: C.label2, fontSize: '12px', fontWeight: 500, lineHeight: '18px', margin: 0 } },
+                  `可能来源（${possible.length} 个，未证实非空文本，不自动关）`),
+                h(
+                  'ul',
+                  { style: { display: 'flex', flexDirection: 'column', gap: '2px', listStyle: 'none', margin: 0, padding: 0 } },
+                  possible.map((source) => h(PromptPossibleCard, { key: source.name, source })),
+                ),
+              ),
+          ),
+        h('p', { style: { color: C.label3, fontSize: '12px', lineHeight: '18px', margin: '4px 0 0' } },
+          '关掉会同时停掉该插件的工具/UI；会话历史不受影响，下一次请求起提示词/工具消失，可能有一次缓存未命中。'),
+      )
+    }
+
     // ------------------------------------------------- conversation view tab
 
     /**
@@ -560,7 +861,14 @@ window.__ModuleLoader__.load({
         if (sessionId === null) return undefined
         sessionPanel.update({ sessionId, notice: null })
         void sessionPanel.load({ sessionId })
-        return undefined
+        // Poll so the default-off policy's own changes (new plugins switched
+        // off, official-page enable approved) appear without a manual refresh.
+        const timer = typeof setInterval === 'function'
+          ? setInterval(() => { void sessionPanel.load({ sessionId }) }, 20_000)
+          : undefined
+        return () => {
+          if (timer !== undefined) clearInterval(timer)
+        }
       }, [sessionId])
 
       const data = state.data
@@ -683,11 +991,20 @@ window.__ModuleLoader__.load({
               String(rows.length)),
           ),
           h(Notice, { tone: 'error' }, state.status === 'error'
-            ? `读取失败：${state.error ?? '未知错误'}。请确认 dsh-xw-plugins 已启用。`
+            ? `读取失败：${state.error ?? '未知错误'}。请确认 dsh-plugin-drawers 已启用。`
             : null),
           h(Notice, null, state.notice),
           content,
         ),
+        h(PromptSourcesSection, {
+          payload: data?.promptSources ?? null,
+          state,
+          actions,
+          onToggle: (plugin, next) => { if (typeof actions?.togglePrompt === 'function') actions.togglePrompt(plugin, next) },
+          onStrictBegin: () => { if (typeof actions?.beginPromptStrict === 'function') actions.beginPromptStrict() },
+          onStrictCancel: () => { if (typeof actions?.cancelPromptStrict === 'function') actions.cancelPromptStrict() },
+          onStrictConfirm: () => { if (typeof actions?.applyPromptStrict === 'function') actions.applyPromptStrict() },
+        }),
         h('p', { style: { color: C.label3, fontSize: '12px', lineHeight: '18px', margin: '4px 0 0' } },
           '开关按会话保存（插件目录旁的 .state.json，按 sessionId）。'
           + '被隐藏的工具不会出现在本会话的工具列表里，也不能被调用；其他会话不受影响。'),
@@ -701,6 +1018,10 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         const sessionActions = {
           toggleSession,
+          togglePrompt,
+          beginPromptStrict,
+          cancelPromptStrict,
+          applyPromptStrict,
           refresh: () => sessionPanel.load({
             force: true,
             sessionId: sessionPanel.store.getSnapshot().sessionId ?? undefined,
@@ -714,7 +1035,7 @@ window.__ModuleLoader__.load({
             return run()
           } catch (error) {
             failures.push(`${label}: ${messageOf(error)}`)
-            console.warn('[dsh-xw-plugins] slot registration failed:', error)
+            console.warn('[dsh-plugin-drawers] slot registration failed:', error)
             return undefined
           }
         }
@@ -732,7 +1053,7 @@ window.__ModuleLoader__.load({
           SessionPluginsTab,
         ))))
 
-        if (failures.length > 0) console.warn('[dsh-xw-plugins] seats failed:', failures)
+        if (failures.length > 0) console.warn('[dsh-plugin-drawers] seats failed:', failures)
       },
     }
   },

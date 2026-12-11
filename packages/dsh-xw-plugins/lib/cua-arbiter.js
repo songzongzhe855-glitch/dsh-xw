@@ -25,7 +25,7 @@
  * The module is pure: no timers it cannot inject, no Host calls. `index.js`
  * owns the Cordis wiring and the actual CUA dispatch used for layout restore.
  *
- * @module dsh-xw-plugins/lib/cua-arbiter
+ * @module dsh-plugin-drawers/lib/cua-arbiter
  */
 
 /** Every CUA tool name starts with this. */
@@ -907,7 +907,7 @@ export class CuaArbiter {
    * Window lanes are parallel with each other but never with the desktop lane.
    * A queued desktop call blocks NEW window grants so a window lane cannot
    * keep the desktop lane waiting forever; a legacy whole-desktop holder or
-   * queue blocks every lane (only legacy-era callers use that path).
+   * queue blocks every lane (normally only screen_batch-era callers use it).
    */
   canGrantLane(lane) {
     if (this.legacyBusy()) return false

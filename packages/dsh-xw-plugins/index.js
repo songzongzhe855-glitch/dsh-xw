@@ -1,5 +1,5 @@
 /**
- * dsh-xw-plugins — Host half.
+ * dsh-plugin-drawers — Host half.
  *
  * One product question: "DSH 插件太多，用户管不过来". The answer is one
  * conversation tab (`conversation.view` id `plugins`) that lists ONLY targeted
@@ -38,10 +38,10 @@
  * `pluginManager.setPluginEnabled` (the documented owner of that state), and
  * per-session choices / kind overrides live in `.state.json` beside this module.
  *
- * @module dsh-xw-plugins
+ * @module dsh-plugin-drawers
  */
 
-import { access, open, readFile, rename, writeFile } from 'node:fs/promises'
+import { access, mkdir, open, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, extname, isAbsolute, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -54,14 +54,23 @@ import {
   parseBundlePatchEntries,
   parseManifestFacts,
   resolveSubpathExport,
+  scanPromptNames,
+  scanPromptTextEvidence,
   scanSourceMarkers,
   scanToolNames,
   scanToolPrefixes,
   summarize,
 } from './lib/classify.js'
 import { CuaArbiter, CuaBusyError, cuaLaneOf, cuaToolKind } from './lib/cua-arbiter.js'
+import {
+  emptyPromptGuard,
+  normalizePromptGuard,
+  promptDisableRecord,
+  promptPolicyDecisions,
+  promptSourceStatus,
+} from './lib/prompt-guard.js'
 
-export const name = 'dsh-xw-plugins'
+export const name = 'dsh-plugin-drawers'
 
 /**
  * The one desktop arbiter for this Host.
@@ -91,13 +100,35 @@ const SOURCE_LIMIT = 512 * 1024
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
 
 /**
- * Where kind overrides and per-session switches live.
+ * Where drawer overrides and session assignments live.
  *
  * Beside the module by default; `DSH_PLUGIN_DRAWERS_STATE` redirects it, which
- * a test run uses so it can never touch real user state.
+ * the Host smoke test uses so a fixture run can never touch real user state.
  */
 function stateFile() {
   return process.env.DSH_PLUGIN_DRAWERS_STATE || join(MODULE_DIR, '.state.json')
+}
+
+/**
+ * Where `screen_batch` snapshots are written when `saveSnapshots` is on.
+ *
+ * Beside the state file (the plugin's own state directory) so it is the same
+ * directory the tab's choices live in unless the deployment redirects state;
+ * `DSH_PLUGIN_DRAWERS_SNAPSHOTS` exists for tests and unusual read-only
+ * installations.
+ */
+function snapshotDirectory() {
+  if (typeof process.env.DSH_PLUGIN_DRAWERS_SNAPSHOTS === 'string' && process.env.DSH_PLUGIN_DRAWERS_SNAPSHOTS !== '') {
+    return process.env.DSH_PLUGIN_DRAWERS_SNAPSHOTS
+  }
+  return join(dirname(stateFile()), 'snapshots')
+}
+
+/** A session id safe to use as one directory name inside the snapshot root. */
+function snapshotSessionSegment(sessionId) {
+  const text = typeof sessionId === 'string' ? sessionId : ''
+  const safe = text.replace(/[^\w.-]+/g, '-').slice(0, 40)
+  return safe === '' ? 'session' : safe
 }
 
 // ------------------------------------------------------------------ utilities
@@ -186,8 +217,9 @@ function isStatePackageName(value) {
  * plugin installed later starts enabled everywhere without a migration.
  */
 function normalizeState(input) {
-  const state = { version: 2, overrides: emptyMap(), sessionSwitches: emptyMap() }
+  const state = { version: 3, overrides: emptyMap(), sessionSwitches: emptyMap(), promptGuard: emptyPromptGuard() }
   if (input === null || typeof input !== 'object' || Array.isArray(input)) return state
+  state.promptGuard = normalizePromptGuard(input.promptGuard)
   if (input.overrides !== null && typeof input.overrides === 'object' && !Array.isArray(input.overrides)) {
     for (const [packageName, value] of Object.entries(input.overrides)) {
       const kind = kindOf(typeof value === 'string' ? value : value?.kind)
@@ -656,6 +688,14 @@ async function buildRow(ctx, packageName, entries, context, errors) {
   // Names built through a template literal cannot be read exactly; the literal
   // prefix can, and the registry turns it back into the real names.
   const toolPrefixes = scanToolPrefixes(sources)
+  // The per-session switch needs tool names; the prompt-source guard needs the
+  // section/context literals the same modules declare and a static hint about
+  // whether any text is non-empty. Both scans read the same independently-
+  // scanned module list, so bundle sub-rows are covered too.
+  const promptNames = markers.prompt > 0 ? scanPromptNames(sources) : { sections: [], contexts: [] }
+  const promptText = markers.prompt > 0
+    ? scanPromptTextEvidence(sources)
+    : { sites: 0, empty: 0, nonEmpty: 0, dynamic: 0 }
   const faces = context.typert.get(packageName) ?? { host: false, client: false }
   const graphMember = context.graph.has(packageName)
   const first = entries[0]
@@ -731,6 +771,9 @@ async function buildRow(ctx, packageName, entries, context, errors) {
       providers: markers.providers,
       toolCandidates,
       toolPrefixes,
+      promptSections: promptNames.sections,
+      promptContexts: promptNames.contexts,
+      promptText,
       // Which modules produced the evidence. A bundle's capability often lives
       // outside exports['.'], so the UI could not otherwise explain why a
       // package is targeted; entries with `disabled: true` were not scanned.
@@ -762,6 +805,7 @@ const scanCache = { at: 0, value: null, pending: null }
 function invalidateScan() {
   scanCache.at = 0
   scanCache.value = null
+  invalidatePromptTexts()
 }
 
 /** Scan every installed package once, with single-flight behavior. */
@@ -957,8 +1001,775 @@ async function buildPayload(ctx, sessionId) {
     // Desktop arbitration state, so a UI can show who holds the screen and who
     // is queued without asking the Host again.
     cua: cuaArbiter.status(),
+    // Prompt-source default-off policy: the sources, their status, and the
+    // counter that matters to the user (how many are currently contributing).
+    promptSources: await promptSnapshotPayload(ctx),
     rows: effective.map((row) => wireRow(row, state, sessionId, registered)),
     errors,
+  }
+}
+
+// ------------------------------------------------ prompt-source default guard
+
+/**
+ * Prompt-contributing plugins are OFF by default, as a persistent rule.
+ *
+ * DSH has no per-entry ownership for system-prompt contributions, so content
+ * filtering is not a safe option: it would break on framework upgrades. This
+ * plugin therefore operates on the plugin SWITCH that the Host already owns:
+ *
+ *   - the first run records every prompt contributor that is already installed
+ *     as grandfathered and changes nothing, so an upgrade does not suddenly
+ *     switch off a knowledge base or a design studio;
+ *   - prompt contributors detected afterwards are switched off through
+ *     `pluginManager.setBundleEnabled(name, false)` (bundles) or
+ *     `pluginManager.setPluginEnabled(entryId, false)` (plain rows), and the
+ *     outcome — including `readOnlyReason`, `restart-required`, `overridden`
+ *     and failures — is persisted and shown;
+ *   - enabling a plugin from this plugin's page records `approved`; enabling it
+ *     on the official Plugins page is discovered by the poll and also counts as
+ *     approval, so the two surfaces never fight over one switch;
+ *   - one explicit route action (with `confirm: true`) closes the grandfathered
+ *     sources too — the user's strict mode, never silent.
+ *
+ * Nothing here touches the profile's package.json: enablement goes through
+ * pluginManager and the guard state lives in this plugin's `.state.json`.
+ */
+const PROMPT_TICK_MS = 30_000
+const PROMPT_MIN_REFRESH_MS = 5_000
+
+/** The last computed prompt snapshot, shared by the route, the tool and the poller. */
+const promptRuntime = {
+  at: 0,
+  sources: [],
+  rawSources: [],
+  possible: [],
+  policy: null,
+  guard: null,
+  pending: null,
+  firstRun: false,
+  lastError: null,
+}
+
+/** A readable name for pluginManager's read-only reason. */
+function promptReadOnlyText(reason) {
+  if (reason === 'management-required') return '该插件携带插件管理自身，不能通过补丁行开关'
+  if (reason === 'unaddressable') return '该插件当前无法通过 profile 补丁定位（unaddressable）'
+  return `该插件只读（${String(reason)}）`
+}
+
+/** Human text for one prompt-source change result. */
+function promptApplicationText(application, enabled, detail) {
+  const verb = enabled ? '开启' : '关闭'
+  if (application === 'applied') {
+    return enabled
+      ? `已${verb}：下一次模型请求起重新贡献提示词/工具`
+      : `已${verb}：下一次模型请求起不再贡献提示词，也不提供工具/UI；会话历史不受影响`
+  }
+  if (application === 'restart-required') return `已保存，需要重启 DSH 后生效（重启前运行时仍是旧状态）`
+  if (application === 'overridden') return `被更高优先级的补丁覆盖，运行期未改变`
+  if (application === 'cancelled') return `已取消${verb}`
+  if (application === 'failed') return `${verb}失败${detail === undefined ? '' : `：${detail}`}`
+  return `已${verb}（结果：${application}）`
+}
+
+/** Normalize one pluginManager ChangeResult into a prompt-source outcome. */
+function promptChangeOutcome(result, enabled, bundle) {
+  const raw = optionalString(result?.application) ?? 'unknown'
+  const application = ['applied', 'restart-required', 'overridden', 'failed', 'cancelled'].includes(raw) ? raw : 'failed'
+  const detail = optionalString(result?.error?.diagnostic) ?? optionalString(result?.error?.code)
+  return {
+    ok: application === 'applied' || application === 'restart-required',
+    status: application,
+    application,
+    pendingRestart: application === 'restart-required',
+    bundle: bundle === true,
+    message: promptApplicationText(application, enabled, detail),
+  }
+}
+
+/** The pluginManager bundle inventory as `name -> BundleInfo`, when available. */
+async function bundleInfoMap(ctx) {
+  const map = new Map()
+  const manager = safeGet(ctx, 'pluginManager')
+  if (typeof manager?.listBundles !== 'function') return map
+  try {
+    const rows = await manager.listBundles()
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (typeof row?.name === 'string' && row.name !== '') map.set(row.name, row)
+    }
+  } catch {
+    // Bundle metadata is an enhancement; the row-level inventory still works.
+  }
+  return map
+}
+
+/** Whether one row contributes to the system prompt at all. */
+function isPromptContributor(row) {
+  return row !== null && typeof row === 'object' && (row.evidence?.prompt ?? 0) > 0
+}
+
+/**
+ * Live `systemPrompt.assemble()` evidence: `name -> text` for every registered
+ * section and context. Empty strings are kept: the caller must see that a
+ * registration exists but contributes nothing (dsh-context's default
+ * promptPrefix/promptSuffix), which is the difference between a real source and
+ * a name-only registration.
+ */
+const promptTextCache = { at: 0, value: null, pending: null, lastError: null }
+const PROMPT_TEXT_TTL_MS = 60_000
+
+/** Drop the live prompt text probe so the next tick samples the new assembly. */
+function invalidatePromptTexts() {
+  promptTextCache.at = 0
+  promptTextCache.value = null
+}
+
+/** Merge one probe's entries into a name->text map, preferring non-empty text. */
+function mergePromptTexts(map, entries) {
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (typeof entry?.name !== 'string' || entry.name === '') continue
+    const text = typeof entry.text === 'string' ? entry.text : ''
+    const previous = map.get(entry.name)
+    if (previous === undefined || (previous.trim().length === 0 && text.trim().length > 0)) {
+      map.set(entry.name, text)
+    }
+  }
+}
+
+/**
+ * Sample the live prompt assembly for non-empty section/context text.
+ *
+ * The registry keeps entries whose text provider returns `''`; assembly alone
+ * cannot tell "configured but empty" from "real contribution", so the text
+ * must be read. Text providers may depend on the running agent (knowledge
+ * canvas), so up to three live agents are sampled and the union of non-empty
+ * text is used. With no live agent, a synthetic empty context is sampled but
+ * the result is marked `hasAgentProbe: false`, which makes every all-empty
+ * verdict "possible" instead of "not a source".
+ */
+async function promptRuntimeTexts(ctx, options = {}) {
+  const now = Date.now()
+  const ttl = promptTextCache.value?.hasAgentProbe === true ? PROMPT_TEXT_TTL_MS : 10_000
+  if (options.force !== true && promptTextCache.value !== null && now - promptTextCache.at < ttl) {
+    return promptTextCache.value
+  }
+  if (promptTextCache.pending !== null) return promptTextCache.pending
+  let task
+  task = (async () => {
+    const service = safeGet(ctx, 'systemPrompt')
+    if (typeof service?.assemble !== 'function') {
+      return {
+        available: false,
+        hasAgentProbe: false,
+        sections: new Map(),
+        contexts: new Map(),
+        probes: 0,
+        error: '当前 Host 没有 systemPrompt.assemble，无法核对运行时文本',
+      }
+    }
+    let agents = []
+    try {
+      const listed = safeGet(ctx, 'agents')?.list?.()
+      if (Array.isArray(listed)) agents = listed
+    } catch {
+      // Fall through to the live-agent mirror below.
+    }
+    if (agents.length === 0) agents = [...liveAgents.values()]
+    // Prefer sessions in this plugin's own workspace: prompt text is often
+    // workspace-dependent (knowledge canvas reads bases from the session cwd).
+    const workspace = dirname(MODULE_DIR)
+    const inWorkspace = (agent) => {
+      const cwd = agent?.session?.header?.cwd
+      if (typeof cwd !== 'string' || cwd === '') return false
+      return cwd === workspace || cwd.startsWith(`${workspace}\\`) || cwd.startsWith(`${workspace}/`)
+    }
+    const ordered = [...agents.filter(inWorkspace), ...agents.filter((agent) => !inWorkspace(agent))]
+    const sampledAgents = ordered.slice(0, 4)
+    // Match the real pre-step assembly context: agent AND scope are set together
+    // (`assembleContextFor` in the agent loop), so scoped contributions are not
+    // silently omitted from the text check.
+    const probes = sampledAgents.map((agent) => ({ agent, scope: agent }))
+    if (probes.length === 0) probes.push({})
+    const sections = new Map()
+    const contexts = new Map()
+    let assembled = false
+    let firstError
+    for (const probe of probes) {
+      try {
+        const assembly = await service.assemble(probe)
+        assembled = true
+        mergePromptTexts(sections, assembly?.sections)
+        mergePromptTexts(contexts, assembly?.contexts)
+      } catch (error) {
+        firstError ??= messageOf(error)
+      }
+    }
+    return {
+      available: assembled,
+      hasAgentProbe: sampledAgents.length > 0,
+      sections,
+      contexts,
+      probes: probes.length,
+      sampledAgents: sampledAgents.map((agent) => agent?.id).filter((id) => typeof id === 'string'),
+      ...(assembled === false && firstError !== undefined ? { error: firstError } : {}),
+    }
+  })().then((value) => {
+    promptTextCache.at = Date.now()
+    promptTextCache.value = value
+    promptTextCache.lastError = value.error ?? null
+    return value
+  }).catch((error) => {
+    promptTextCache.lastError = messageOf(error)
+    throw error
+  }).finally(() => {
+    if (promptTextCache.pending === task) promptTextCache.pending = null
+  })
+  promptTextCache.pending = task
+  return task
+}
+
+/**
+ * Decide whether one prompt-capable plugin is a REAL source.
+ *
+ * Rules:
+ *  - runtime assembly proves a name's text non-empty → source;
+ *  - all extracted names are present in the assembly with empty text → not a
+ *    source at all (dsh-context with its empty promptPrefix/promptSuffix);
+ *  - dynamic/unresolved text with no statically non-empty literal → possible
+ *    hint only, never auto-disabled;
+ *  - no assembly service → only statically non-empty text counts.
+ */
+function promptEffectiveness(row, runtime) {
+  const sections = Array.isArray(row.evidence?.promptSections) ? row.evidence.promptSections : []
+  const contexts = Array.isArray(row.evidence?.promptContexts) ? row.evidence.promptContexts : []
+  const staticText = row.evidence?.promptText ?? { sites: 0, empty: 0, nonEmpty: 0, dynamic: 0 }
+  const names = [
+    ...sections.map((name) => ({ kind: 'section', name })),
+    ...contexts.map((name) => ({ kind: 'context', name })),
+  ]
+  const hasRuntime = runtime?.available === true
+  const hasAgentProbe = runtime?.hasAgentProbe === true
+  let known = 0
+  let empty = 0
+  const nonEmpty = []
+  if (hasRuntime) {
+    for (const entry of names) {
+      const map = entry.kind === 'section' ? runtime.sections : runtime.contexts
+      const text = map.get(entry.name)
+      if (text === undefined) continue
+      known += 1
+      if (text.trim().length > 0) nonEmpty.push(entry.name)
+      else empty += 1
+    }
+  }
+  const staticNonEmpty = staticText.nonEmpty > 0
+  const staticAllEmpty = staticText.sites > 0 && staticText.nonEmpty === 0 && staticText.dynamic === 0
+  let effective = false
+  let mode
+  if (names.length > 0 && hasRuntime && known === names.length) {
+    if (nonEmpty.length > 0) {
+      effective = true
+      mode = 'runtime-text'
+    } else if (!hasAgentProbe) {
+      mode = 'possible-no-agent'
+    } else {
+      mode = 'empty-runtime'
+    }
+  } else if (names.length > 0 && hasRuntime) {
+    if (nonEmpty.length > 0) {
+      effective = true
+      mode = 'runtime-text'
+    } else if (staticNonEmpty) {
+      effective = true
+      mode = 'static-text'
+    } else if (!hasAgentProbe) {
+      mode = 'possible-no-agent'
+    } else {
+      mode = 'possible-unknown-names'
+    }
+  } else if (hasRuntime) {
+    if (staticNonEmpty) {
+      effective = true
+      mode = 'static-text'
+    } else if (staticAllEmpty) {
+      mode = 'empty-static'
+    } else {
+      mode = 'possible-dynamic-text'
+    }
+  } else if (staticNonEmpty) {
+    effective = true
+    mode = 'static-text'
+  } else if (staticAllEmpty) {
+    mode = 'empty-static'
+  } else {
+    mode = 'possible-no-runtime'
+  }
+  return {
+    effective,
+    mode,
+    effectiveNames: nonEmpty,
+    runtimeKnown: known,
+    runtimeEmpty: empty,
+    staticText,
+    verification: hasRuntime ? (hasAgentProbe ? 'runtime' : 'runtime-no-agent') : 'static-only',
+  }
+}
+
+/** A user-facing reason for a possible (not proven) prompt source. */
+function promptPossibleReason(mode) {
+  if (mode === 'possible-no-runtime') return '读不到运行时提示词装配，且源码没有证明非空文本；只作可能来源提示，不自动关'
+  if (mode === 'possible-no-agent') return '当前没有活跃会话可采样，无法核对文本是否非空；只作可能来源提示，不自动关'
+  if (mode === 'possible-unknown-names') return '运行时装配里找不到提取到的 section/context 名称，无法证明非空；只作可能来源提示，不自动关'
+  if (mode === 'possible-dynamic-text') return '提示词文本由代码动态生成，运行时未证实非空；只作可能来源提示，不自动关'
+  return '未证实有非空提示词贡献；只作可能来源提示，不自动关'
+}
+
+/**
+ * Describe one prompt-capable plugin.
+ *
+ * `selfProtected` marks this plugin's own package and the bundle that contains
+ * it: auto-disabling those would tear down the very page doing the closing.
+ * Returns `null` when the plugin has prompt registrations but every registration
+ * is provably empty (it is not a source at all).
+ */
+async function promptSourceOf(ctx, row, bundleMap, guard, runtime) {
+  const manager = safeGet(ctx, 'pluginManager')
+  const entries = row.entries.filter((entry) => typeof entry.entryId === 'string' && entry.entryId !== '')
+  const bundleInfo = bundleMap.get(row.name)
+  const module = await packageDirectory(ctx, row.name)
+  // Two independent proofs, because the profile's `node_modules` entry is a
+  // junction on Windows: the row may resolve to the profile path while
+  // `MODULE_DIR` is the real directory the module was imported from. The
+  // package name is the stable identity; the path test stays as a fallback.
+  const selfProtected = row.name === name
+    || (module !== undefined
+      && (MODULE_DIR === module || MODULE_DIR.startsWith(`${module}\\`) || MODULE_DIR.startsWith(`${module}/`)))
+  const hasBundleRows = bundleInfo !== undefined && Array.isArray(bundleInfo.rows) && bundleInfo.rows.length > 0
+  const bundle = row.hasBundle === true || hasBundleRows
+  const readOnlyReason = optionalString(bundleInfo?.readOnlyReason)
+    ?? optionalString(entries.find((entry) => typeof entry.readOnly === 'string')?.readOnly)
+  const canControl = selfProtected !== true
+    && readOnlyReason === undefined
+    && (bundle
+      ? typeof manager?.setBundleEnabled === 'function'
+      : entries.length > 0 && typeof manager?.setPluginEnabled === 'function')
+  const verdict = promptEffectiveness(row, runtime)
+  if (!verdict.effective && (verdict.mode === 'empty-runtime' || verdict.mode === 'empty-static')) return null
+  const source = {
+    name: row.name,
+    title: row.title ?? row.name,
+    official: row.name.startsWith('@deepseek-ai/'),
+    prompt: {
+      count: row.evidence?.prompt ?? 0,
+      sections: Array.isArray(row.evidence?.promptSections) ? row.evidence.promptSections : [],
+      contexts: Array.isArray(row.evidence?.promptContexts) ? row.evidence.promptContexts : [],
+      modules: Array.isArray(row.evidence?.bundleModules) ? row.evidence.bundleModules.length : 0,
+      staticText: verdict.staticText,
+      effectiveNames: verdict.effectiveNames,
+      verification: verdict.verification,
+    },
+    enabled: row.enabled === true,
+    bundle,
+    entryIds: entries.map((entry) => entry.entryId),
+    readOnlyReason,
+    canControl,
+    selfProtected: selfProtected === true,
+    effective: verdict.effective,
+  }
+  if (!verdict.effective) source.possibleReason = promptPossibleReason(verdict.mode)
+  return source
+}
+
+/** Current inventory plus the stored guard, without changing anything. */
+async function computePromptSources(ctx) {
+  const state = await loadState()
+  const guard = normalizePromptGuard(state.promptGuard)
+  const { rows } = await scan(ctx)
+  const effective = effectiveRows(rows, state)
+  const bundleMap = await bundleInfoMap(ctx)
+  const runtime = await promptRuntimeTexts(ctx)
+  const sources = []
+  const possible = []
+  const selfSkipped = []
+  for (const row of effective) {
+    if (!isPromptContributor(row)) continue
+    const source = await promptSourceOf(ctx, row, bundleMap, guard, runtime)
+    if (source === null) continue
+    if (source.selfProtected === true) {
+      // This plugin (or a bundle that contains it) is never listed as a source:
+      // closing it would tear down this very page. It is counted, not offered.
+      selfSkipped.push(source.name)
+      continue
+    }
+    if (source.effective === true) sources.push(source)
+    else possible.push(source)
+  }
+  sources.sort((left, right) => String(left.name).localeCompare(String(right.name)))
+  possible.sort((left, right) => String(left.name).localeCompare(String(right.name)))
+  return { state, guard, sources, possible, selfSkipped, runtime, manager: safeGet(ctx, 'pluginManager') }
+}
+
+/** One source as the Client receives it. */
+function promptWireSource(source, guard) {
+  const record = guard.disabled[source.name] ?? null
+  return {
+    name: source.name,
+    title: source.title,
+    official: source.official,
+    prompt: source.prompt,
+    enabled: source.enabled,
+    bundle: source.bundle,
+    readOnlyReason: source.readOnlyReason,
+    canControl: source.canControl,
+    selfProtected: source.selfProtected,
+    status: promptSourceStatus({ name: source.name, enabled: source.enabled }, guard),
+    record: record === null ? null : {
+      at: record.at,
+      by: record.by,
+      status: record.status,
+      pendingRestart: record.pendingRestart === true,
+      message: record.message,
+      readOnlyReason: record.readOnlyReason,
+      attempts: record.attempts,
+    },
+  }
+}
+
+/** One "possibly contributes" source as the Client receives it (no switch). */
+function promptWirePossible(source) {
+  return {
+    name: source.name,
+    title: source.title,
+    official: source.official,
+    prompt: source.prompt,
+    enabled: source.enabled,
+    reason: source.possibleReason,
+  }
+}
+
+/** The policy summary the Client shows above the prompt-source list. */
+function promptPolicyOf(guard, sources, managerAvailable, possible = [], runtime = null) {
+  const statuses = sources.map((source) => promptSourceStatus({ name: source.name, enabled: source.enabled }, guard))
+  const count = (test) => statuses.filter(test).length
+  return {
+    initializedAt: guard.initializedAt,
+    strictAt: guard.strictAt,
+    lastTickAt: guard.lastTickAt,
+    managerAvailable: managerAvailable === true,
+    total: sources.length,
+    possible: possible.length,
+    enabled: sources.filter((source) => source.enabled === true).length,
+    grandfathered: count((status) => status === 'grandfathered'),
+    approved: count((status) => status === 'approved' || status === 'approved-pending'),
+    autoDisabled: count((status) => status === 'auto-disabled' || status === 'strict-disabled' || status === 'manual-disabled' || status === 'already-disabled'),
+    pendingRestart: count((status) => status === 'pending-restart'),
+    blocked: count((status) => status === 'blocked' || status === 'overridden' || status === 'failed'),
+    textProbe: runtime === null
+      ? { available: false }
+      : {
+        available: runtime.available === true,
+        sampledAgents: Array.isArray(runtime.sampledAgents) ? runtime.sampledAgents.length : 0,
+        probes: runtime.probes ?? 0,
+        ...(runtime.error === undefined ? {} : { error: runtime.error }),
+      },
+    firstRun: promptRuntime.firstRun === true,
+  }
+}
+
+/** The prompt-source section of the wire payload. */
+function promptGuardPayload(error) {
+  const guard = promptRuntime.guard ?? emptyPromptGuard()
+  const sources = Array.isArray(promptRuntime.sources) ? promptRuntime.sources : []
+  const possible = Array.isArray(promptRuntime.possible) ? promptRuntime.possible : []
+  const managerAvailable = promptRuntime.policy?.managerAvailable === true
+  return {
+    sources,
+    possible,
+    policy: {
+      ...(promptRuntime.policy ?? promptPolicyOf(guard, [], managerAvailable, [], null)),
+      firstRun: promptRuntime.firstRun === true,
+      ...(error === undefined ? {} : { error: messageOf(error) }),
+      ...(promptRuntime.lastError === null ? {} : { lastError: promptRuntime.lastError }),
+    },
+  }
+}
+
+/** Refresh the prompt runtime from the inventory, applying one guard tick. */
+async function runPromptGuardTick(ctx, options = {}) {
+  if (promptRuntime.pending !== null) return promptRuntime.pending
+  promptRuntime.pending = (async () => {
+    const now = Date.now()
+    const { state, guard: initialGuard, sources, possible, selfSkipped, runtime, manager } = await computePromptSources(ctx)
+    let guard = initialGuard
+    let firstRun = false
+    let changed = false
+    const results = []
+    if (guard.initializedAt === null) {
+      // First run: keep every prompt-capable plugin exactly as it is — including
+      // "possible" ones whose text cannot be proven yet (a cold outline cache
+      // must not make a real source look new on the next tick).
+      firstRun = true
+      const decisions = promptPolicyDecisions([...sources, ...possible], guard, { now })
+      guard = { ...guard, initializedAt: now, lastTickAt: now, grandfathered: emptyMap() }
+      for (const name of decisions.grandfather) guard.grandfathered[name] = true
+      changed = true
+    } else if (options.strict === true) {
+      const strict = await applyPromptStrictTick(ctx, sources, guard, now)
+      guard = strict.guard
+      results.push(...strict.results)
+      changed = true
+    } else {
+      const decisions = promptPolicyDecisions(sources, guard, { now })
+      if (decisions.approve.length > 0) {
+        for (const name of decisions.approve) {
+          guard.approved[name] = true
+          delete guard.disabled[name]
+        }
+        changed = true
+      }
+      if (decisions.settleRestart.length > 0) {
+        for (const name of decisions.settleRestart) {
+          const record = guard.disabled[name]
+          if (record !== undefined) {
+            record.pendingRestart = false
+            record.status = 'applied'
+          }
+        }
+        changed = true
+      }
+      if (decisions.observeDisabled.length > 0) {
+        for (const name of decisions.observeDisabled) {
+          guard.disabled[name] = promptDisableRecord(undefined, { status: 'already-disabled', by: 'auto', now })
+        }
+        changed = true
+      }
+      if (decisions.disable.length > 0) {
+        if (manager === undefined) {
+          promptRuntime.lastError = 'pluginManager 暂不可用，提示词来源的默认关已暂缓，下一次轮询会重试'
+        } else {
+          for (const name of decisions.disable) {
+            const source = sources.find((item) => item.name === name)
+            if (source === undefined) continue
+            const outcome = await setPromptPluginEnabled(ctx, source, false, 'auto')
+            guard.disabled[name] = promptDisableRecord(guard.disabled[name], { ...outcome, by: 'auto', now })
+            results.push({ name, title: source.title, ...outcome })
+            if (outcome.status === 'applied') {
+              source.enabled = false
+            } else if (outcome.status === 'restart-required') {
+              source.enabled = true
+            }
+            changed = true
+          }
+        }
+      }
+      guard.lastTickAt = now
+      changed = true
+    }
+    if (changed) {
+      state.promptGuard = guard
+      await saveState(state)
+    }
+    promptRuntime.guard = guard
+    promptRuntime.rawSources = sources
+    promptRuntime.sources = sources.map((source) => promptWireSource(source, guard))
+    promptRuntime.possible = possible.map((source) => promptWirePossible(source))
+    promptRuntime.policy = {
+      ...promptPolicyOf(guard, sources, manager !== undefined, possible, runtime),
+      selfProtected: Array.isArray(selfSkipped) ? selfSkipped.length : 0,
+      results: results.slice(-12),
+    }
+    promptRuntime.at = Date.now()
+    promptRuntime.firstRun = firstRun
+    if (results.length > 0) {
+      // An applied/overridden switch changes which registrations exist.
+      invalidatePromptTexts()
+      promptRuntime.lastError = null
+    }
+    return promptRuntime
+  })().finally(() => {
+    promptRuntime.pending = null
+  })
+  return promptRuntime.pending
+}
+
+/** Close every prompt contributor that is currently enabled (explicit strict mode). */
+async function applyPromptStrictTick(ctx, sources, guard, now) {
+  const results = []
+  const enabled = sources.filter((source) => source.enabled === true)
+  for (const source of enabled) {
+    const outcome = await setPromptPluginEnabled(ctx, source, false, 'strict')
+    guard.disabled[source.name] = promptDisableRecord(guard.disabled[source.name], { ...outcome, by: 'strict', now })
+    results.push({ name: source.name, title: source.title, ...outcome })
+    if (outcome.status === 'applied') source.enabled = false
+  }
+  guard.strictAt = now
+  guard.lastTickAt = now
+  if (enabled.length > 0) invalidatePromptTexts()
+  return { guard, results }
+}
+
+/**
+ * Switch one plugin through the official Host owner.
+ *
+ * Bundles go through `setBundleEnabled(name, enabled)`; plain rows go through
+ * `setPluginEnabled(entryId, enabled)` for every Loader row the package owns.
+ * A `readOnlyReason` is reported as blocked and never "forced".
+ */
+async function setPromptPluginEnabled(ctx, source, enabled, by) {
+  const manager = safeGet(ctx, 'pluginManager')
+  if (manager === undefined) {
+    return { ok: false, status: 'failed', message: '当前组合没有 pluginManager，无法开关插件', pendingRestart: false, bundle: source.bundle }
+  }
+  if (source.selfProtected === true) {
+    return { ok: false, status: 'blocked', message: '这是本插件自身或它所在的组合包：为避免把管理界面自己关掉，不自动关闭', pendingRestart: false, bundle: source.bundle }
+  }
+  if (source.readOnlyReason !== undefined) {
+    return {
+      ok: false,
+      status: 'blocked',
+      message: promptReadOnlyText(source.readOnlyReason),
+      readOnlyReason: source.readOnlyReason,
+      pendingRestart: false,
+      bundle: source.bundle,
+    }
+  }
+  try {
+    if (source.bundle === true) {
+      if (typeof manager.setBundleEnabled !== 'function') {
+        return { ok: false, status: 'blocked', message: '当前 Host 没有 setBundleEnabled，无法开关这个 bundle', pendingRestart: false, bundle: true }
+      }
+      const result = await manager.setBundleEnabled(source.name, enabled)
+      return promptChangeOutcome(result, enabled, true)
+    }
+    if (typeof manager.setPluginEnabled !== 'function' || source.entryIds.length === 0) {
+      return { ok: false, status: 'blocked', message: '当前 Host 没有可用的行级开关接口', pendingRestart: false, bundle: false }
+    }
+    const outcomes = []
+    for (const entryId of source.entryIds) {
+      try {
+        const result = await manager.setPluginEnabled(entryId, enabled)
+        outcomes.push(promptChangeOutcome(result, enabled, false))
+      } catch (error) {
+        outcomes.push({ ok: false, status: 'failed', message: `开关失败：${messageOf(error)}`, pendingRestart: false, bundle: false })
+      }
+    }
+    const worst = outcomes.find((outcome) => outcome.status === 'failed' || outcome.status === 'cancelled')
+      ?? outcomes.find((outcome) => outcome.status === 'overridden')
+      ?? outcomes.find((outcome) => outcome.status === 'restart-required')
+      ?? outcomes[0]
+    return {
+      ok: worst?.ok === true,
+      status: worst?.status ?? 'failed',
+      pendingRestart: worst?.pendingRestart === true,
+      bundle: false,
+      message: outcomes.map((outcome) => outcome.message).join('；'),
+    }
+  } catch (error) {
+    return { ok: false, status: 'failed', message: `开关失败：${messageOf(error)}`, pendingRestart: false, bundle: source.bundle === true }
+  }
+}
+
+/** Toggle one prompt source from the UI, recording approval/manual state. */
+async function togglePromptSource(ctx, body) {
+  const packageName = optionalString(body.plugin)
+  if (packageName === undefined) throw new DrawersError(400, 'drawers/bad-request', '缺少 plugin')
+  const enabled = body.enabled !== false
+  await runPromptGuardTick(ctx)
+  const source = promptRuntime.rawSources.find((item) => item.name === packageName)
+  if (source === undefined) {
+    const possible = promptRuntime.possible.find((item) => item.name === packageName)
+    if (possible !== undefined) {
+      throw new DrawersError(409, 'drawers/possible-prompt-source', `「${packageName}」有提示词注册，但运行时未证实非空文本；只作可能来源提示，不提供开关`)
+    }
+    throw new DrawersError(404, 'drawers/unknown-prompt-source', `「${packageName}」不是有效提示词来源（没有检测到非空 system prompt 贡献）`)
+  }
+  const wire = promptRuntime.sources.find((item) => item.name === packageName)
+  if (source.enabled === enabled) {
+    return {
+      ok: true,
+      change: { plugin: packageName, enabled, status: wire?.status, message: enabled ? '该插件已开启' : '该插件已关闭' },
+      promptSources: promptGuardPayload(),
+    }
+  }
+  const outcome = await setPromptPluginEnabled(ctx, source, enabled, 'manual')
+  invalidatePromptTexts()
+  const state = await loadState()
+  let guard = normalizePromptGuard(state.promptGuard)
+  const now = Date.now()
+  if (enabled) {
+    if (outcome.ok) {
+      guard.approved[packageName] = true
+      delete guard.disabled[packageName]
+    }
+  } else {
+    delete guard.approved[packageName]
+    guard.disabled[packageName] = promptDisableRecord(guard.disabled[packageName], { ...outcome, by: 'manual', now })
+  }
+  state.promptGuard = guard
+  await saveState(state)
+  invalidateScan()
+  await runPromptGuardTick(ctx)
+  return {
+    ok: outcome.ok,
+    change: { plugin: packageName, enabled, status: outcome.status, message: outcome.message, pendingRestart: outcome.pendingRestart === true },
+    promptSources: promptGuardPayload(),
+  }
+}
+
+/** Explicit strict mode: close every currently enabled prompt source after confirmation. */
+async function applyPromptStrict(ctx, body) {
+  if (body.confirm !== true) {
+    throw new DrawersError(400, 'drawers/confirmation-required', '严格模式需要二次确认（confirm: true）')
+  }
+  await runPromptGuardTick(ctx)
+  await runPromptGuardTick(ctx, { strict: true })
+  return {
+    ok: promptRuntime.policy?.results?.every((result) => result.ok !== false) !== false,
+    change: {
+      strictAt: promptRuntime.guard?.strictAt ?? null,
+      results: promptRuntime.policy?.results ?? [],
+      message: (promptRuntime.policy?.results ?? []).map((result) => `${result.title ?? result.name}：${result.message}`).join('；'),
+    },
+    promptSources: promptGuardPayload(),
+  }
+}
+
+/** Ensure the guard has been computed recently; used by the route payload. */
+async function promptSnapshotPayload(ctx, options = {}) {
+  const stale = promptRuntime.at === 0 || Date.now() - promptRuntime.at > PROMPT_MIN_REFRESH_MS
+  if (stale || options.force === true) {
+    try {
+      await runPromptGuardTick(ctx)
+    } catch (error) {
+      ctx.logger?.warn?.(`[dsh-plugin-drawers] 提示词来源守护失败：${messageOf(error)}`)
+      return promptGuardPayload(error)
+    }
+  }
+  return promptGuardPayload()
+}
+
+/** Start the background poll; a no-op in tests that opt out. */
+let promptTimer = null
+function startPromptGuard(ctx) {
+  if (process.env.DSH_PLUGIN_DRAWERS_PROMPT_TIMER === 'off') return
+  if (promptTimer !== null) return
+  const tick = () => {
+    void runPromptGuardTick(ctx).catch((error) => {
+      promptRuntime.lastError = messageOf(error)
+      ctx.logger?.warn?.(`[dsh-plugin-drawers] 提示词来源轮询失败：${messageOf(error)}`)
+    })
+  }
+  tick()
+  promptTimer = setInterval(tick, PROMPT_TICK_MS)
+  if (typeof promptTimer?.unref === 'function') promptTimer.unref()
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      if (promptTimer !== null) {
+        clearInterval(promptTimer)
+        promptTimer = null
+      }
+    }, 'dsh-plugin-drawers: 提示词来源守护')
   }
 }
 
@@ -1015,7 +1826,7 @@ function installRestriction(agent, names) {
     }
     const dispose = agent.ctx.effect(
       () => tools.restrict({ deny: names }),
-      'dsh-xw-plugins: 按会话隐藏工具',
+      'dsh-plugin-drawers: 按会话隐藏工具',
     )
     return {
       dispose() {
@@ -1148,7 +1959,7 @@ function refreshSessionRestriction(ctx, sessionId) {
     const { rows } = await scan(ctx)
     await applySessionSwitches(ctx, sessionId, effectiveRows(rows, state))
   })().catch((error) => {
-    ctx.logger?.warn?.(`[dsh-xw-plugins] 应用会话工具可见性失败：${messageOf(error)}`)
+    ctx.logger?.warn?.(`[dsh-plugin-drawers] 应用会话工具可见性失败：${messageOf(error)}`)
   })
 }
 
@@ -1197,7 +2008,7 @@ function trackSessionToolVisibility(ctx) {
         refreshSessionRestriction(ctx, agent.id)
       }
     } catch (error) {
-      ctx.logger?.warn?.(`[dsh-xw-plugins] 枚举现存 agent 失败：${messageOf(error)}`)
+      ctx.logger?.warn?.(`[dsh-plugin-drawers] 枚举现存 agent 失败：${messageOf(error)}`)
     }
   })
   if (typeof ctx.effect === 'function') {
@@ -1205,7 +2016,7 @@ function trackSessionToolVisibility(ctx) {
       for (const sessionId of [...liveRestrictions.keys()]) liftRestriction(sessionId)
       liveAgents.clear()
       pendingSessions.clear()
-    }, 'dsh-xw-plugins: 会话工具可见性')
+    }, 'dsh-plugin-drawers: 会话工具可见性')
   }
 }
 
@@ -1437,6 +2248,12 @@ async function handleRequest(ctx, request) {
     }
     if (action === 'session-toggle') return json(200, await toggleSessionPlugin(ctx, body))
     if (action === 'set-enabled') return json(200, await setGlobalEnabled(ctx, body))
+    if (action === 'prompt-toggle') return json(200, await togglePromptSource(ctx, body))
+    if (action === 'prompt-apply-all') return json(200, await applyPromptStrict(ctx, body))
+    if (action === 'prompt-refresh') {
+      invalidateScan()
+      return json(200, { ok: true, promptSources: await promptSnapshotPayload(ctx, { force: true }) })
+    }
     if (action === 'session-tools') return json(200, await readSessionTools(ctx, body))
     if (action === 'override') return json(200, await setOverride(ctx, body))
     if (action === 'cua-status') return json(200, { ok: true, cua: cuaArbiter.status() })
@@ -1445,7 +2262,7 @@ async function handleRequest(ctx, request) {
     if (error instanceof DrawersError) {
       return json(error.status, { ok: false, error: { code: error.code, message: error.message } })
     }
-    ctx.logger?.warn?.(`[dsh-xw-plugins] 路由失败：${messageOf(error)}`)
+    ctx.logger?.warn?.(`[dsh-plugin-drawers] 路由失败：${messageOf(error)}`)
     return json(500, { ok: false, error: { code: 'drawers/internal', message: messageOf(error) } })
   }
 }
@@ -1494,12 +2311,12 @@ const TOOL_PARAMETERS = {
   properties: {
     action: {
       type: 'string',
-      enum: ['list', 'override', 'session_switch', 'session_tools', 'cua'],
-      description: 'list reads the inventory; session_switch turns one targeted plugin off/on for one session; session_tools prints the tools that session can currently see; cua prints the desktop arbiter state (holder, queue, per-session snapshots); override pins or clears a classification.',
+      enum: ['list', 'override', 'session_switch', 'session_tools', 'cua', 'prompt', 'prompt_switch'],
+      description: 'list reads the inventory; session_switch turns one targeted plugin off/on for one session; session_tools prints the tools that session can currently see; cua prints the desktop arbiter state; prompt lists prompt-contributing plugins and the default-off policy; prompt_switch toggles one prompt source for all sessions (marks it approved when enabling); override pins or clears a classification.',
     },
     plugin: { type: 'string', description: 'Exact package name, as list prints it.' },
     sessionId: { type: 'string', description: 'Target session id; defaults to the calling session.' },
-    enabled: { type: 'boolean', description: 'For session_switch: true makes the plugin available again in that session, false hides its tools there.' },
+    enabled: { type: 'boolean', description: 'For session_switch: true makes the plugin available again in that session, false hides its tools there. For prompt_switch: the plugin-level switch.' },
     kind: { type: 'string', enum: ['once', 'global', 'targeted'], description: 'Desired kind for override; omit to clear the override.' },
   },
 }
@@ -1550,9 +2367,54 @@ async function runToolInner(ctx, args, exec) {
     const summary = summarize(effective)
     const head = `共 ${summary.total} 个插件：一次性 ${summary.once}、全域 ${summary.global}、针对性 ${summary.targeted}；`
       + `已停用 ${summary.disabled} 个、手动指定 ${summary.overridden} 个。会话开关只对针对性插件生效。`
+    const promptPayload = await promptSnapshotPayload(ctx)
+    const policy = promptPayload.policy ?? {}
+    const promptLine = `提示词来源：${String(policy.total ?? 0)} 个（已启用 ${String(policy.enabled ?? 0)}、历史保留 ${String(policy.grandfathered ?? 0)}、已默认关 ${String(policy.autoDisabled ?? 0)}、待重启 ${String(policy.pendingRestart ?? 0)}、无法处理 ${String(policy.blocked ?? 0)}）；可能来源 ${String(policy.possible ?? 0)} 个。`
     const errorLine = errors.length === 0 ? '' : `\n注意：${errors.slice(0, 4).join('；')}`
     const described = effective.map((row) => describeRows([{ ...row, tools: mapRowTools(row, registered) }])[0])
-    return { ok: true, message: `${head}\n${described.join('\n')}${errorLine}` }
+    return { ok: true, message: `${head}\n${promptLine}\n${described.join('\n')}${errorLine}` }
+  }
+  if (action === 'prompt') {
+    const payload = await promptSnapshotPayload(ctx, { force: true })
+    const policy = payload.policy ?? {}
+    const head = `提示词来源：共 ${String(policy.total ?? 0)} 个，已启用 ${String(policy.enabled ?? 0)} 个；`
+      + `历史保留 ${String(policy.grandfathered ?? 0)}、已批准 ${String(policy.approved ?? 0)}、已默认关 ${String(policy.autoDisabled ?? 0)}、`
+      + `待重启 ${String(policy.pendingRestart ?? 0)}、无法处理 ${String(policy.blocked ?? 0)}；`
+      + `可能来源 ${String(policy.possible ?? 0)} 个（不自动关）。`
+    const line = (source) => {
+      const names = [
+        source.prompt?.sections?.length ? `section ${source.prompt.sections.join('、')}` : '',
+        source.prompt?.contexts?.length ? `context ${source.prompt.contexts.join('、')}` : '',
+      ].filter((part) => part !== '').join('；')
+      const verified = source.prompt?.effectiveNames?.length
+        ? `；运行时非空：${source.prompt.effectiveNames.join('、')}`
+        : ''
+      return `- ${source.name}（${source.title}，${source.official ? '官方' : '第三方'}；改写 ${String(source.prompt?.count ?? 0)} 处`
+        + `${names === '' ? '；未提取到 section/context 名称' : `；${names}`}${verified}；`
+        + `${source.enabled ? '已启用' : '已停用'}；状态 ${source.status}`
+        + `${source.readOnlyReason === undefined ? '' : `；只读：${source.readOnlyReason}`}）`
+    }
+    const rows = Array.isArray(payload.sources) ? payload.sources.map(line) : []
+    const possible = Array.isArray(payload.possible)
+      ? payload.possible.map((source) => `- 可能：${source.name}（${source.reason}）`)
+      : []
+    const probe = policy.textProbe ?? {}
+    const probeHint = probe.available === true
+      ? `文本核对：运行时装配可用，采样 ${String(probe.sampledAgents ?? 0)} 个活跃会话。`
+      : '文本核对：运行时装配不可用，只有源码里静态非空文本才算来源。'
+    const hint = '规则：只把运行时非空文本的提示词贡献算来源；空文本注册不算。首次运行已存在的来源不自动关；之后新检测到的默认关；开启视为批准。可能来源只提示、不自动关。'
+    return { ok: true, message: `${head}\n${probeHint}\n${hint}\n${rows.join('\n')}${possible.length === 0 ? '' : `\n${possible.join('\n')}`}` }
+  }
+  if (action === 'prompt_switch') {
+    const plugin = optionalString(args?.plugin)
+    if (plugin === undefined) return { ok: false, message: 'prompt_switch 需要 plugin 参数（包名）' }
+    try {
+      const result = await togglePromptSource(ctx, { plugin, enabled: args?.enabled !== false })
+      return { ok: result.ok, message: `${result.change.message ?? '已处理'}（插件级开关，影响所有会话；开启会记为已批准）` }
+    } catch (error) {
+      if (error instanceof DrawersError) return { ok: false, message: error.message }
+      throw error
+    }
   }
   if (action === 'session_switch') {
     const plugin = optionalString(args?.plugin)
@@ -1668,7 +2530,7 @@ function installTool(ctx) {
     const parametersIssue = schemaViolation(TOOL_PARAMETERS, 'plugin_drawers.parameters')
     const outputIssue = schemaViolation(TOOL_OUTPUT, 'plugin_drawers.output')
     if (parametersIssue !== undefined || outputIssue !== undefined) {
-      ctx.logger?.warn?.(`[dsh-xw-plugins] 跳过工具注册：${parametersIssue ?? outputIssue}`)
+      ctx.logger?.warn?.(`[dsh-plugin-drawers] 跳过工具注册：${parametersIssue ?? outputIssue}`)
       return
     }
     ctx.tools.register({
@@ -1677,7 +2539,9 @@ function installTool(ctx) {
         + 'session_switch turns one targeted plugin off/on for ONE session only (its tools stop being visible to that session agent; other sessions are untouched); '
         + 'session_tools prints what one session agent can currently see; '
         + 'cua prints the desktop arbiter: the exclusive desktop (whole-screen) lane, the parallel per-window lanes, '
-        + 'who holds or queues on each lane, and each session\'s last snapshot.',
+        + 'who holds or queues on each lane, and each session\'s last snapshot; '
+        + 'prompt lists prompt-contributing plugins under the default-off rule (existing sources were grandfathered on '
+        + 'the first run, later ones are switched off automatically, enabling one is an approval), and prompt_switch toggles one.',
       parameters: TOOL_PARAMETERS,
       output: {
         schema: TOOL_OUTPUT,
@@ -1687,7 +2551,7 @@ function installTool(ctx) {
       execute: (args, exec) => runTool(ctx, args, exec),
     })
   } catch (error) {
-    ctx.logger?.warn?.(`[dsh-xw-plugins] 工具注册失败：${messageOf(error)}`)
+    ctx.logger?.warn?.(`[dsh-plugin-drawers] 工具注册失败：${messageOf(error)}`)
   }
 }
 
@@ -1727,7 +2591,7 @@ async function dispatchInternalCua(ctx, agent, name, args, signal) {
     definition = undefined
   }
   if (definition === undefined || typeof definition.execute !== 'function') {
-    ctx.logger?.warn?.(`[dsh-xw-plugins] 内部 CUA 工具不可用：${name}`)
+    ctx.logger?.warn?.(`[dsh-plugin-drawers] 内部 CUA 工具不可用：${name}`)
     return undefined
   }
   internalCuaDispatch += 1
@@ -1746,7 +2610,7 @@ async function dispatchInternalCua(ctx, agent, name, args, signal) {
     })
     return { isError: false, value }
   } catch (error) {
-    ctx.logger?.warn?.(`[dsh-xw-plugins] 内部 CUA 调用失败（${name}）：${messageOf(error)}`)
+    ctx.logger?.warn?.(`[dsh-plugin-drawers] 内部 CUA 调用失败（${name}）：${messageOf(error)}`)
     return undefined
   } finally {
     internalCuaDispatch -= 1
@@ -1955,7 +2819,7 @@ function installCuaArbiter(ctx) {
       granted = await cuaArbiter.begin(sessionId, exec.name, exec.signal, laneContext)
     } catch (error) {
       if (error instanceof CuaBusyError) {
-        ctx.logger?.warn?.(`[dsh-xw-plugins] 界面操作被排队拒绝：${error.message}`)
+        ctx.logger?.warn?.(`[dsh-plugin-drawers] 界面操作被排队拒绝：${error.message}`)
         return cuaBusyResult(error)
       }
       if (error !== null && typeof error === 'object' && error.name === 'AbortError') {
@@ -1974,7 +2838,7 @@ function installCuaArbiter(ctx) {
         if (granted.switched && cuaArbiter.hasLayout(sessionId)) await restoreLayout(exec.agent, sessionId, exec.signal, scope)
         else if (!cuaArbiter.hasLayout(sessionId)) await captureLayout(exec.agent, sessionId, exec.signal)
       } catch (error) {
-        ctx.logger?.warn?.(`[dsh-xw-plugins] 界面布局保存/恢复失败：${messageOf(error)}`)
+        ctx.logger?.warn?.(`[dsh-plugin-drawers] 界面布局保存/恢复失败：${messageOf(error)}`)
       }
       const result = await next()
       cuaArbiter.observed(sessionId, exec.name, exec.arguments, result)
@@ -2012,7 +2876,7 @@ function installCuaArbiter(ctx) {
     try {
       cuaArbiter.releaseTurn(agent.id)
     } catch (error) {
-      ctx.logger?.warn?.(`[dsh-xw-plugins] 交棒失败：${messageOf(error)}`)
+      ctx.logger?.warn?.(`[dsh-plugin-drawers] 交棒失败：${messageOf(error)}`)
     }
   }
   const offStatus = ctx.on('agent/status', (payload) => {
@@ -2032,7 +2896,7 @@ function installCuaArbiter(ctx) {
     }
     cuaArbiter.dispose()
   }
-  if (typeof ctx.effect === 'function') ctx.effect(() => dispose, 'dsh-xw-plugins: CUA arbiter')
+  if (typeof ctx.effect === 'function') ctx.effect(() => dispose, 'dsh-plugin-drawers: CUA arbiter')
 }
 
 // --------------------------------------------------------------------- apply
@@ -2061,30 +2925,33 @@ export function apply(ctx) {
             const settled = dispose?.()
             if (settled !== null && typeof settled?.catch === 'function') settled.catch(() => {})
           } catch (error) {
-            scope.logger?.warn?.(`[dsh-xw-plugins] 路由卸载失败：${messageOf(error)}`)
+            scope.logger?.warn?.(`[dsh-plugin-drawers] 路由卸载失败：${messageOf(error)}`)
           }
         }
       }
       // `effect` is what removes the route when this plugin is disabled; a
       // composition without it still gets the route, just without cleanup.
-      if (typeof scope.effect === 'function') scope.effect(register, 'dsh-xw-plugins: Fetch route')
+      if (typeof scope.effect === 'function') scope.effect(register, 'dsh-plugin-drawers: Fetch route')
       else register()
     } catch (error) {
-      ctx.logger?.warn?.(`[dsh-xw-plugins] 路由挂载失败：${messageOf(error)}`)
+      ctx.logger?.warn?.(`[dsh-plugin-drawers] 路由挂载失败：${messageOf(error)}`)
     }
   })
-  ctx.inject(['tools'], (scope) => {
-    installTool(scope)
-  })
+  ctx.inject(['tools'], (scope) => installTool(scope))
   try {
     trackSessionToolVisibility(ctx)
   } catch (error) {
-    ctx.logger?.warn?.(`[dsh-xw-plugins] 会话工具可见性挂载失败：${messageOf(error)}`)
+    ctx.logger?.warn?.(`[dsh-plugin-drawers] 会话工具可见性挂载失败：${messageOf(error)}`)
   }
   try {
     installCuaArbiter(ctx)
   } catch (error) {
-    ctx.logger?.warn?.(`[dsh-xw-plugins] 界面操作排队挂载失败：${messageOf(error)}`)
+    ctx.logger?.warn?.(`[dsh-plugin-drawers] 界面操作排队挂载失败：${messageOf(error)}`)
+  }
+  try {
+    startPromptGuard(ctx)
+  } catch (error) {
+    ctx.logger?.warn?.(`[dsh-plugin-drawers] 提示词来源守护挂载失败：${messageOf(error)}`)
   }
 }
 

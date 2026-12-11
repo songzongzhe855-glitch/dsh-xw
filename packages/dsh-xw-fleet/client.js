@@ -1,5 +1,5 @@
 /**
- * dsh-xw-fleet — Client half: a non-modal floating 「曦薇团队」 panel on the left,
+ * dsh-fleet-ui — Client half: a non-modal floating 「曦薇团队」 panel on the left,
  * a sidebar page, and a tiny badge on the room leader's sidebar row.
  *
  * The native subagents that make up a room never appear in the normal sidebar,
@@ -36,11 +36,11 @@
  *      `scope: 'rooms'` mode answers the roster; this half never reads
  *      dsh-context's projections, so the panel cannot be broken by its internals.
  *
- * @module dsh-xw-fleet/client
+ * @module dsh-fleet-ui/client
  */
 
 window.__ModuleLoader__.load({
-  id: 'dsh-xw-fleet',
+  id: 'dsh-fleet-ui',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -99,6 +99,34 @@ window.__ModuleLoader__.load({
       'tab.fleet': '编队',
       'team.panel': '曦薇团队',
       'team.handleTip': '曦薇团队（点一下开/关）',
+      'team.more': '管理',
+      'team.manage': '管理',
+      'team.promote': '升为组长',
+      'team.dispatch': '派任务',
+      'team.spawn': '＋新代理',
+      'team.stop': '停止',
+      'team.cancel': '取消',
+      'team.confirm': '确认',
+      'team.acting': '执行中…',
+      'team.labelField': '代理名字',
+      'team.taskField': '任务内容（可留空，让它先报到）',
+      'team.promoteHint': '把 {name} 设成组长？它会接管这个房间，用户之后直接跟它对话；旧组长保留为普通成员。',
+      'team.stopHint': '停止 {name} 当前正在跑的回合？不会把它从团队里移除。',
+      'team.actionDone': '已执行：{message}',
+      'team.actionError': '操作失败：{message}',
+      'team.manageTitle': '管理 · {name}',
+      'team.managePick': '选择要对这个成员执行的操作',
+      'team.dangerZone': '危险操作',
+      'team.fieldName': '代理名字（可选）',
+      'team.fieldTask': '任务内容',
+      'team.fieldTaskRequired': '任务内容（必填）',
+      'team.submit': '确认执行',
+      'team.done': '完成',
+      'team.okTitle': '操作成功',
+      'team.errTitle': '操作失败',
+      'team.confirmPromote': '确认升为组长',
+      'team.confirmStop': '确认停止',
+      'team.noRoom': '这条名单没有房间归属，无法执行；刷新后再试',
       'team.overlayTitle': '曦薇团队',
       'team.overlayMeta': '组长：{leader} · {n} 名成员',
       'team.leaderTag': '组长',
@@ -231,12 +259,93 @@ window.__ModuleLoader__.load({
       'edge.in': '收到',
       'common.loading': '加载中…',
       'common.unknown': '未知',
+      'chat.panel': '群聊',
+      'chat.glyphTip': '房间群聊',
+      'chat.title': '房间群聊',
+      'chat.subtitle': '像微信群一样看整个房间：你发的在右边，代理说的在左边，主持人最后收尾。',
+      'chat.meta': '{room} · 主持人 {host} · 最多 {rounds} 轮',
+      'chat.hostLeader': '组长（你）',
+      'chat.hostMember': '成员 {host}',
+      'chat.loading': '正在读消息…',
+      'chat.empty': '这个房间还没有消息。发一句，让组长开一轮讨论。',
+      'chat.noRooms': '还没有房间：先让组长用 create_room 建一个。',
+      'chat.error': '读取失败：{message}',
+      'chat.retry': '重试',
+      'chat.refresh': '刷新',
+      'chat.placeholder': '在房间里说一句…（Enter 发送，Shift+Enter 换行）',
+      'chat.send': '发送',
+      'chat.sending': '发送中…',
+      'chat.sent': '已发给组长，等它开一轮。',
+      'chat.offline': '组长会话不在线：先在左侧打开它再回来发送。',
+      'chat.members': '{count} 名成员',
+      'chat.round': '第 {round} 轮',
+      'chat.you': '我',
+      'chat.leader': '组长',
+      'chat.hostTag': '主持人',
+      'chat.hint': '主持人最后发言；到第 {rounds} 轮为止，之后由主持人收尾。',
+      'chat.select': '选择房间',
+      'subagent.panel': '子代理',
+      'subagent.glyphTip': '子代理管理',
+      'subagent.title': '子代理',
+      'subagent.subtitle': '当前会话树里的全部子代理，按最近活动从新到旧排；一行一个，带状态与最后一条消息。',
+      'subagent.meta': '共 {total} 个 · 运行中 {running} · 可删除 {deletable}',
+      'subagent.parent': '父',
+      'subagent.loading': '正在读子代理…',
+      'subagent.empty': '这棵树里还没有子代理。',
+      'subagent.error': '读取失败：{message}',
+      'subagent.retry': '重试',
+      'subagent.refresh': '刷新',
+      'subagent.stop': '停止',
+      'subagent.delete': '删除',
+      'subagent.acting': '执行中…',
+      'subagent.cancel': '取消',
+      'subagent.confirm': '确认',
+      'subagent.done': '已执行。',
+      'subagent.actionError': '操作失败：{message}',
+      'subagent.stopTitle': '停止这个子代理？',
+      'subagent.stopBody': '停止 {name} 当前正在跑的回合。它不会被移出目录，之后仍可以用 send_message 续聊；内核没有单个 detach/delete API。',
+      'subagent.deleteTitle': '永久删除这个子代理？',
+      'subagent.deleteBody': '删除 {name} 的磁盘日志、投影缓存与工作区分属。没有撤销。\n\n注意：父会话的子代理目录是「只追加日志」，删掉磁盘后那里会留下一条 diagnostic: unavailable 的残行，无法消除。',
+      'subagent.stopHint': '只停当前回合，不移出目录',
+      'subagent.deleteHint': '删除磁盘日志（不可撤销）',
+      'subagent.deleteBlocked': '这个子代理还活着：先停止；内核没有单个 detach/delete API',
+      'subagent.diagnostic': '目录里有这一行，但日志已经不在了：{reason}',
+      'subagent.limit': '内核限制：子代理目录是只追加日志，删磁盘会留下 diagnostic: unavailable 残行；drainDescendants 会连整棵树拆掉并阻塞新准入，所以没有把它做成删除按钮。',
+      'subagent.warnings': '{message}',
     }
 
     const EN = {
       'tab.fleet': 'Fleet',
       'team.panel': 'Xiwei team',
       'team.handleTip': 'Xiwei team (click to toggle)',
+      'team.more': 'Manage',
+      'team.manage': 'Manage',
+      'team.promote': 'Make leader',
+      'team.dispatch': 'Send task',
+      'team.spawn': '+ New agent',
+      'team.stop': 'Stop',
+      'team.cancel': 'Cancel',
+      'team.confirm': 'Confirm',
+      'team.acting': 'Working…',
+      'team.labelField': 'Agent label',
+      'team.taskField': 'Task (leave empty to just check in)',
+      'team.promoteHint': 'Make {name} the leader? It takes over this room and the user talks to it; the old leader stays as a member.',
+      'team.stopHint': 'Stop the current turn of {name}? It stays in the team.',
+      'team.actionDone': 'Done: {message}',
+      'team.actionError': 'Failed: {message}',
+      'team.manageTitle': 'Manage · {name}',
+      'team.managePick': 'Choose what to do with this agent',
+      'team.dangerZone': 'Dangerous',
+      'team.fieldName': 'Agent label (optional)',
+      'team.fieldTask': 'Task',
+      'team.fieldTaskRequired': 'Task (required)',
+      'team.submit': 'Run',
+      'team.done': 'Done',
+      'team.okTitle': 'Success',
+      'team.errTitle': 'Failed',
+      'team.confirmPromote': 'Make leader',
+      'team.confirmStop': 'Stop now',
+      'team.noRoom': 'This row has no room recorded; refresh and try again',
       'team.overlayTitle': 'Xiwei team',
       'team.overlayMeta': 'Lead: {leader} · {n} member(s)',
       'team.leaderTag': 'Lead',
@@ -369,6 +478,59 @@ window.__ModuleLoader__.load({
       'edge.in': 'in',
       'common.loading': 'Loading…',
       'common.unknown': 'unknown',
+      'chat.panel': 'Room chat',
+      'chat.glyphTip': 'Room chat',
+      'chat.title': 'Room chat',
+      'chat.subtitle': 'The whole room like a group chat: your messages on the right, agents on the left, the host wraps up.',
+      'chat.meta': '{room} · host {host} · up to {rounds} round(s)',
+      'chat.hostLeader': 'Leader (you)',
+      'chat.hostMember': 'Member {host}',
+      'chat.loading': 'Reading messages…',
+      'chat.empty': 'No messages yet. Say something and the leader will open a round.',
+      'chat.noRooms': 'No rooms yet: ask the leader to create one with create_room.',
+      'chat.error': 'Could not read: {message}',
+      'chat.retry': 'Retry',
+      'chat.refresh': 'Refresh',
+      'chat.placeholder': 'Say something in the room… (Enter sends, Shift+Enter adds a line)',
+      'chat.send': 'Send',
+      'chat.sending': 'Sending…',
+      'chat.sent': 'Sent to the leader; waiting for the round.',
+      'chat.offline': 'The leader session is offline: open it on the left, then send again.',
+      'chat.members': '{count} member(s)',
+      'chat.round': 'round {round}',
+      'chat.you': 'Me',
+      'chat.leader': 'Leader',
+      'chat.hostTag': 'Host',
+      'chat.hint': 'The host speaks last; up to {rounds} round(s), then the host wraps up.',
+      'chat.select': 'Choose a room',
+      'subagent.panel': 'Subagents',
+      'subagent.glyphTip': 'Subagent management',
+      'subagent.title': 'Subagents',
+      'subagent.subtitle': 'Every subagent in the current conversation tree, newest activity first, with its state and last visible message.',
+      'subagent.meta': '{total} total · {running} running · {deletable} deletable',
+      'subagent.parent': 'parent',
+      'subagent.loading': 'Reading subagents…',
+      'subagent.empty': 'No subagents in this tree yet.',
+      'subagent.error': 'Could not read: {message}',
+      'subagent.retry': 'Retry',
+      'subagent.refresh': 'Refresh',
+      'subagent.stop': 'Stop',
+      'subagent.delete': 'Delete',
+      'subagent.acting': 'Working…',
+      'subagent.cancel': 'Cancel',
+      'subagent.confirm': 'Confirm',
+      'subagent.done': 'Done.',
+      'subagent.actionError': 'Action failed: {message}',
+      'subagent.stopTitle': 'Stop this subagent?',
+      'subagent.stopBody': 'Stops {name}\'s current turn. It is NOT removed from the catalog and stays continuable with send_message; the kernel has no single-child detach/delete API.',
+      'subagent.deleteTitle': 'Delete this subagent permanently?',
+      'subagent.deleteBody': 'Removes {name}\'s log on disk, its projection cache and its workspace membership. There is no undo.\n\nNote: the parent\'s subagent catalog is an append-only log, so a `diagnostic: unavailable` row will remain there and cannot be removed.',
+      'subagent.stopHint': 'Stops the current turn only; not removed from the catalog',
+      'subagent.deleteHint': 'Deletes the log on disk (no undo)',
+      'subagent.deleteBlocked': 'This subagent is still live: stop it first; the kernel has no single-child detach/delete API',
+      'subagent.diagnostic': 'The catalog names this row but its log is gone: {reason}',
+      'subagent.limit': 'Kernel limits: the subagent catalog is an append-only log, so deleting the log leaves a `diagnostic: unavailable` row; and drainDescendants tears down the whole tree and blocks new admission, so it is not wired to the delete button.',
+      'subagent.warnings': '{message}',
     }
 
     /** Translator over this plugin's own dictionaries; registration is best-effort. */
@@ -404,6 +566,10 @@ window.__ModuleLoader__.load({
     const REPORTS_API = 'api/fleet-ui/reports'
     /** The one write this panel offers: switching a live agent's preset. */
     const ACTION_API = 'api/fleet-ui/action'
+
+    /** One room's group chat: GET reads the merged transcript, POST speaks into it. */
+    const ROOM_CHAT_API = 'api/fleet-ui/room-chat'
+
     const POLL_MS = 5000
 
     /** Report kind → badge/dot colour. Unknown kinds stay neutral. */
@@ -2251,7 +2417,7 @@ window.__ModuleLoader__.load({
         return run()
       } catch (error) {
         failures.push(`${label}: ${messageOf(error)}`)
-        console.warn('[dsh-xw-fleet] slot registration failed:', error)
+        console.warn('[dsh-fleet-ui] slot registration failed:', error)
         return undefined
       }
     }
@@ -2816,6 +2982,49 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Resolve which room one roster row belongs to.
+     *
+     * The Host stamps `roomId` on every roster node (leader, member and
+     * subagent), so normally this is a one-field read. The walk below is the
+     * belt-and-braces path for an older payload or a synthesized node: match the
+     * row id against the leader / members / children of each room.
+     * @param {object[]} rooms - the payload's rooms.
+     * @param {object} node - the row's node.
+     * @returns {{ roomId: string, member: string } | null} the promote target:
+     * room id plus the member id (empty for a leader row), or null when the row
+     * cannot be attributed to a room.
+     */
+    function manageTargetOf(rooms, node) {
+      if (node === null || typeof node !== 'object') return null
+      const id = typeof node.id === 'string' ? node.id : ''
+      let roomId = typeof node.roomId === 'string' && node.roomId !== '' ? node.roomId : ''
+      if (roomId === '') {
+        for (const room of Array.isArray(rooms) ? rooms : []) {
+          if (room === null || typeof room !== 'object') continue
+          const candidateId = typeof room.roomId === 'string' ? room.roomId : ''
+          if (candidateId === '' || id === '') continue
+          const walk = (candidate) => {
+            if (candidate === null || typeof candidate !== 'object') return false
+            if (candidate.id === id) return true
+            for (const child of Array.isArray(candidate.children) ? candidate.children : []) {
+              if (walk(child)) return true
+            }
+            return false
+          }
+          if (walk(room.leader) || (Array.isArray(room.members) && room.members.some((member) => walk(member)))) {
+            roomId = candidateId
+            break
+          }
+        }
+      }
+      if (roomId === '') return null
+      const member = node.role === 'member'
+        ? (typeof node.memberId === 'string' && node.memberId !== '' ? node.memberId : id)
+        : ''
+      return { roomId, member }
+    }
+
+    /**
      * The floating 「曦薇团队」 panel + its always-on handle.
      *
      * Non-modal by construction: `shell.overlay` renders into the app frame with
@@ -2830,6 +3039,12 @@ window.__ModuleLoader__.load({
       return function TeamOverlay() {
         const [, setTick] = useState(0)
         const [state, setState] = useState({ status: 'loading', rooms: [], error: null })
+        /** Open action sheet: `{ kind: 'menu'|'promote'|'spawn'|'dispatch'|'interrupt', node }`. */
+        const [dialog, setDialog] = useState(null)
+        const [form, setForm] = useState({ label: '', task: '' })
+        const [busy, setBusy] = useState(false)
+        const [actionError, setActionError] = useState(null)
+        const [actionOk, setActionOk] = useState(null)
         const aliveRef = useRef(true)
         const abortRef = useRef(null)
         const open = isTeamOverlayOpen()
@@ -2926,6 +3141,47 @@ window.__ModuleLoader__.load({
           }
         }, [])
 
+        /**
+         * Run one user-level team action through `/api/fleet-ui/action`.
+         * `dsh-agent-org` owns the room registry and the kernel transport, so this
+         * panel never edits state itself: it asks the host and reloads the roster.
+         */
+        const runTeamAction = useCallback(async (payload) => {
+          setBusy(true)
+          setActionError(null)
+          try {
+            const response = await fetch(ACTION_API, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(payload),
+            })
+            let answer = null
+            try {
+              answer = await response.json()
+            } catch {
+              // The error line below carries the diagnostic.
+            }
+            if (!response.ok || answer?.ok !== true) {
+              throw new Error(answer?.error?.message ?? `HTTP ${String(response.status)}`)
+            }
+            // Keep the modal open with an explicit success state: the roster is
+            // refreshed underneath, and the user closes it when they have read
+            // the outcome (never a silent close on top of a slow action).
+            const result = answer?.result
+            let summary = 'OK'
+            if (typeof result === 'string' && result !== '') summary = result
+            else if (result !== null && typeof result === 'object') {
+              summary = typeof result.message === 'string' && result.message !== '' ? result.message : JSON.stringify(result)
+            }
+            setActionOk(String(summary).slice(0, 240))
+            await load()
+          } catch (error) {
+            setActionError(messageOf(error))
+          } finally {
+            setBusy(false)
+          }
+        }, [load])
+
         useEffect(() => {
           aliveRef.current = true
           void load()
@@ -2943,18 +3199,38 @@ window.__ModuleLoader__.load({
           }
         }, [load])
 
-        // Esc closes; capture phase so a focused composer does not swallow it.
+        // Esc closes the floating panel; capture phase so a focused composer does
+        // not swallow it. While the management modal is open, the modal owns Esc.
         useEffect(() => {
           if (!open) return undefined
           const onKeyDown = (event) => {
             if (event.key !== 'Escape') return
+            if (dialog !== null) return
             event.stopPropagation()
             if (typeof event.preventDefault === 'function') event.preventDefault()
             setTeamOverlayOpen(false)
           }
           window.addEventListener('keydown', onKeyDown, true)
           return () => window.removeEventListener('keydown', onKeyDown, true)
-        }, [open])
+        }, [open, dialog])
+
+        // The management modal's own Escape: capture + immediate stop, so the
+        // panel's listener above never also closes the panel.
+        useEffect(() => {
+          if (dialog === null) return undefined
+          const onKeyDown = (event) => {
+            if (event.key !== 'Escape') return
+            event.stopImmediatePropagation?.()
+            event.stopPropagation()
+            if (typeof event.preventDefault === 'function') event.preventDefault()
+            setDialog(null)
+            setForm({ label: '', task: '' })
+            setActionError(null)
+            setActionOk(null)
+          }
+          window.addEventListener('keydown', onKeyDown, true)
+          return () => window.removeEventListener('keydown', onKeyDown, true)
+        }, [dialog])
 
         const renderNode = (node, depth) => {
           if (node === null || typeof node !== 'object') return null
@@ -3007,12 +3283,231 @@ window.__ModuleLoader__.load({
               : null,
             h('span', { style: { color: C.label1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', flex: '0 1 auto' } }, rowNameOf(node)),
             presetTagOf(t, node),
+            h('button', {
+              type: 'button',
+              title: t('team.more'),
+              'aria-label': t('team.more'),
+              onPointerDown: (event) => {
+                event.stopPropagation()
+              },
+              onKeyDown: (event) => {
+                // Keep Enter/Space on this button from reaching the row's own
+                // keyboard opener; the modal is the only thing it may open.
+                event.stopPropagation()
+              },
+              onClick: (event) => {
+                event.stopPropagation()
+                setActionError(null)
+                setActionOk(null)
+                setForm({ label: '', task: '' })
+                setDialog({ kind: 'menu', node })
+              },
+              style: { background: 'transparent', border: `1px solid ${C.border}`, borderRadius: '6px', color: C.label2, cursor: 'pointer', flex: '0 0 auto', fontSize: '11px', lineHeight: '1.4', minHeight: '24px', padding: '2px 8px' },
+            }, t('team.manage')),
             h('span', { style: { flex: '1 1 auto' } }),
             tokens === '' ? null : h('span', { style: { color: C.label2, fontSize: '10px', flex: '0 0 auto' } }, tokens)),
             children.length > 0 && isOpen ? children.map((child) => renderNode(child, depth + 1)) : null,
           )
         }
 
+        /**
+         * The management dialog for one roster row.
+         *
+         * A page-level centered modal (mask + dialog) instead of a cramped strip
+         * inside the 272px panel: 36px hit targets, a readable title
+         * 「管理 · 成员名」, primary / danger tones, labelled form fields, a
+         * disabled submit while the action runs, and the result kept on screen.
+         * Every control stops propagation, so opening it can never navigate the
+         * row; Esc and a mask click close it (the panel itself stays open).
+         */
+        const manageModal = dialog === null ? null : (() => {
+          const node = dialog.node ?? {}
+          const name = rowNameOf(node)
+          const close = () => {
+            setDialog(null)
+            setForm({ label: '', task: '' })
+            setActionError(null)
+            setActionOk(null)
+          }
+          const go = (kind) => {
+            setActionError(null)
+            setActionOk(null)
+            setDialog({ kind, node })
+          }
+          const disabled = busy === true
+          const button = (label, onClick, tone = 'default') => h('button', {
+            type: 'button',
+            disabled,
+            onClick: (event) => {
+              event.stopPropagation()
+              if (!disabled) onClick()
+            },
+            style: {
+              alignItems: 'center',
+              background: 'transparent',
+              border: `1px solid ${tone === 'danger' ? C.error : tone === 'primary' ? C.brand : C.border}`,
+              borderRadius: '8px',
+              color: tone === 'danger' ? C.error : tone === 'primary' ? C.brand : C.label1,
+              cursor: disabled ? 'default' : 'pointer',
+              display: 'flex',
+              fontSize: '13px',
+              fontWeight: tone === 'primary' ? 600 : 400,
+              justifyContent: 'flex-start',
+              minHeight: '36px',
+              opacity: disabled ? 0.55 : 1,
+              padding: '0 14px',
+              textAlign: 'left',
+              width: '100%',
+            },
+          }, label)
+          const fieldStyle = {
+            background: C.base,
+            border: `1px solid ${C.border}`,
+            borderRadius: '8px',
+            boxSizing: 'border-box',
+            color: C.label1,
+            fontFamily: 'inherit',
+            fontSize: '13px',
+            padding: '8px 10px',
+            width: '100%',
+          }
+          const labeled = (text, control) => h('label', {
+            style: { color: C.label2, display: 'flex', flexDirection: 'column', fontSize: '12px', gap: '6px', marginBottom: '12px' },
+          }, h('span', null, text), control)
+          const hint = (text) => h('p', { style: { color: C.label1, fontSize: '13px', lineHeight: '1.6', margin: '0 0 14px' } }, text)
+          const target = manageTargetOf(state.rooms, node)
+
+          let dialogBody
+          let dialogFooter
+          if (actionOk !== null) {
+            dialogBody = h(Fragment, null,
+              h('div', { style: { color: C.success, fontSize: '12px', fontWeight: 600, marginBottom: '8px' } }, t('team.okTitle')),
+              h('div', { style: { color: C.label1, fontSize: '13px', lineHeight: '1.6', wordBreak: 'break-word' } }, t('team.actionDone', { message: actionOk })))
+            dialogFooter = [button(t('team.done'), close, 'primary')]
+          } else if (actionError !== null) {
+            dialogBody = h(Fragment, null,
+              h('div', { style: { color: C.error, fontSize: '12px', fontWeight: 600, marginBottom: '8px' } }, t('team.errTitle')),
+              h('div', { style: { color: C.label1, fontSize: '13px', lineHeight: '1.6', wordBreak: 'break-word' } }, t('team.actionError', { message: actionError })))
+            dialogFooter = [button(t('team.retry'), () => go(dialog.kind), 'primary'), button(t('team.cancel'), close)]
+          } else if (dialog.kind === 'menu') {
+            const top = []
+            if (node.role === 'member') top.push(button(t('team.promote'), () => go('promote'), 'primary'))
+            top.push(button(t('team.dispatch'), () => go('dispatch'), 'primary'))
+            if (node.role === 'leader' || node.role === 'solo') top.push(button(t('team.spawn'), () => go('spawn')))
+            dialogBody = h(Fragment, null,
+              h('p', { style: { color: C.label2, fontSize: '12px', margin: '0 0 12px' } }, t('team.managePick')),
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } }, top),
+              h('div', { style: { color: C.error, fontSize: '11px', margin: '14px 0 8px' } }, t('team.dangerZone')),
+              button(t('team.stop'), () => go('interrupt'), 'danger'))
+            dialogFooter = [button(t('team.cancel'), close)]
+          } else if (dialog.kind === 'promote') {
+            dialogBody = hint(t('team.promoteHint', { name }))
+            dialogFooter = [
+              button(t('team.confirmPromote'), () => {
+                if (target === null) {
+                  setActionError(t('team.noRoom'))
+                  return
+                }
+                void runTeamAction({ action: 'promote-agent', room: target.roomId, member: target.member })
+              }, 'primary'),
+              button(t('team.cancel'), close),
+            ]
+          } else if (dialog.kind === 'interrupt') {
+            dialogBody = hint(t('team.stopHint', { name }))
+            dialogFooter = [
+              button(t('team.confirmStop'), () => {
+                void runTeamAction({ action: 'interrupt-agent', target: node.id })
+              }, 'danger'),
+              button(t('team.cancel'), close),
+            ]
+          } else if (dialog.kind === 'spawn') {
+            dialogBody = h(Fragment, null,
+              labeled(t('team.fieldName'), h('input', {
+                value: form.label,
+                onChange: (event) => setForm((current) => ({ ...current, label: event.target.value })),
+                style: fieldStyle,
+              })),
+              labeled(t('team.fieldTask'), h('textarea', {
+                value: form.task,
+                rows: 3,
+                onChange: (event) => setForm((current) => ({ ...current, task: event.target.value })),
+                style: { ...fieldStyle, resize: 'vertical' },
+              })))
+            dialogFooter = [
+              button(busy ? t('team.acting') : t('team.submit'), () => {
+                void runTeamAction({
+                  action: 'spawn-agent',
+                  parent: node.id,
+                  label: form.label.trim(),
+                  task: form.task.trim(),
+                })
+              }, 'primary'),
+              button(t('team.cancel'), close),
+            ]
+          } else {
+            dialogBody = labeled(t('team.fieldTaskRequired'), h('textarea', {
+              value: form.task,
+              rows: 4,
+              onChange: (event) => setForm((current) => ({ ...current, task: event.target.value })),
+              style: { ...fieldStyle, resize: 'vertical' },
+            }))
+            dialogFooter = [
+              button(busy ? t('team.acting') : t('team.submit'), () => {
+                if (form.task.trim() === '') {
+                  setActionError(t('team.fieldTaskRequired'))
+                  return
+                }
+                void runTeamAction({ action: 'dispatch-task', target: node.id, text: form.task.trim() })
+              }, 'primary'),
+              button(t('team.cancel'), close),
+            ]
+          }
+
+          const mask = h('div', {
+            'aria-hidden': 'true',
+            onClick: close,
+            style: { background: C.overlay, inset: 0, position: 'fixed', zIndex: 70 },
+          })
+          const surface = h('div', {
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': t('team.manageTitle', { name }),
+            onClick: (event) => event.stopPropagation(),
+            onPointerDown: (event) => event.stopPropagation(),
+            style: {
+              background: C.layer1,
+              border: `1px solid ${C.border2}`,
+              borderRadius: '12px',
+              boxSizing: 'border-box',
+              color: C.label1,
+              left: '50%',
+              maxHeight: 'min(80vh, 560px)',
+              overflow: 'auto',
+              padding: '16px',
+              position: 'fixed',
+              top: '50%',
+              transform: 'translate(-50%, -50%)',
+              width: 'min(400px, calc(100vw - 48px))',
+              zIndex: 71,
+            },
+          },
+          h('div', { style: { alignItems: 'center', display: 'flex', gap: '8px', marginBottom: '14px' } },
+            h('div', { style: { flex: '1 1 auto', fontSize: '15px', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, t('team.manageTitle', { name })),
+            h('button', {
+              type: 'button',
+              title: t('team.close'),
+              'aria-label': t('team.close'),
+              onClick: (event) => {
+                event.stopPropagation()
+                close()
+              },
+              style: { background: 'transparent', border: `1px solid ${C.border}`, borderRadius: '8px', color: C.label1, cursor: 'pointer', fontSize: '14px', height: '28px', lineHeight: '26px', padding: '0 10px' },
+            }, '×')),
+          dialogBody,
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '16px' } }, dialogFooter))
+
+          return h(Overlay, null, mask, surface)
+        })()
         const body = state.rooms.length === 0
           ? h('div', { style: { padding: '10px 10px 12px', color: state.status === 'error' ? C.error : C.label2, fontSize: '11px' } },
             state.status === 'error'
@@ -3097,7 +3592,8 @@ window.__ModuleLoader__.load({
                 style: { color: C.label2, fontSize: '10px', marginTop: '2px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
               }, overlayMetaOf(t, state.rooms) || '—')),
             h('div', { style: { flex: '1 1 auto', minHeight: 0, overflowY: 'auto', padding: '4px 4px 6px' }, role: 'tree', 'aria-label': t('team.overlayTitle') }, body))
-            : null)
+            : null,
+          manageModal)
       }
     }
 
@@ -3375,6 +3871,761 @@ window.__ModuleLoader__.load({
       return total
     }
 
+    // ------------------------------------------------------------ room chat
+
+    /** Sidebar id/order of the room-chat page. */
+    const CHAT_PANEL_ID = 'xiwei-room-chat'
+    const CHAT_PANEL_ORDER = 26
+
+    /** A room chat is a live conversation, so it polls faster than the roster. */
+    const CHAT_POLL_MS = 2000
+
+    /** The `sidebar.panellist` glyph for the room chat: two speech bubbles. */
+    function RoomChatGlyph(props) {
+      const size = typeof props?.size === 'number' ? props.size : 16
+      return h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+      },
+      h('path', { d: 'M2 3.5h8.5v5H5l-2.5 2v-2H2z' }),
+      h('path', { d: 'M6.5 12.5h7.5v-4h-2' }))
+    }
+
+    /** GET one room's merged chat transcript. */
+    async function fetchRoomChat(roomId, signal) {
+      const query = typeof roomId === 'string' && roomId !== '' ? `?room=${encodeURIComponent(roomId)}` : ''
+      const response = await fetch(`${ROOM_CHAT_API}${query}`, { method: 'GET', signal })
+      let payload = null
+      try {
+        payload = await response.json()
+      } catch {
+        // The caller's status line stays the diagnostic.
+      }
+      if (!response.ok) throw new Error(payload?.error?.message ?? `HTTP ${String(response.status)}`)
+      return payload ?? {}
+    }
+
+    /** POST the human's message into the room's leader Session. */
+    async function sendRoomChat(roomId, text) {
+      const response = await fetch(ROOM_CHAT_API, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ room: roomId, text }),
+      })
+      let payload = null
+      try {
+        payload = await response.json()
+      } catch {
+        // The caller's status line stays the diagnostic.
+      }
+      if (!response.ok || payload?.ok !== true) {
+        throw new Error(payload?.error?.message ?? `HTTP ${String(response.status)}`)
+      }
+      return payload
+    }
+
+    /** HH:MM for one bubble; empty when the event carries no usable time. */
+    function chatClock(value) {
+      if (!Number.isFinite(value) || value <= 0) return ''
+      try {
+        return new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      } catch {
+        return ''
+      }
+    }
+
+    /**
+     * The room-chat page: one room read as a group chat.
+     *
+     * The layout is the WeChat one the user asked for: their own messages right,
+     * every agent's message left with name and avatar, the host marked on its bubbles.
+     * The transcript itself is computed by our host half from the member Sessions'
+     * logs, so the page never guesses who said what.
+     */
+    function makeRoomChatPanel(ctx) {
+      const t = createTranslator(ctx)
+      return function RoomChatPanel() {
+        const [state, setState] = useState({ status: 'loading', rooms: [], room: null, messages: [], warnings: [], error: null })
+        const [selected, setSelected] = useState('')
+        const [draft, setDraft] = useState('')
+        const [sendState, setSendState] = useState({ status: 'idle', error: null, note: null })
+        const [stick, setStick] = useState(true)
+        const abortRef = useRef(null)
+        const aliveRef = useRef(true)
+        const scrollerRef = useRef(null)
+
+        const load = useCallback(async () => {
+          try {
+            abortRef.current?.abort?.()
+          } catch {
+            // An already-settled controller is fine.
+          }
+          let controller = null
+          try {
+            controller = typeof AbortController === 'function' ? new AbortController() : null
+          } catch {
+            controller = null
+          }
+          abortRef.current = controller
+          try {
+            const payload = await fetchRoomChat(selected, controller?.signal)
+            if (!aliveRef.current) return
+            const rooms = Array.isArray(payload.rooms) ? payload.rooms : []
+            setState({
+              status: 'ready',
+              rooms,
+              room: payload.room ?? null,
+              messages: Array.isArray(payload.messages) ? payload.messages : [],
+              warnings: Array.isArray(payload.warnings) ? payload.warnings : [],
+              error: null,
+            })
+            if (selected === '' && payload.room !== null && payload.room !== undefined) {
+              setSelected(String(payload.room.roomId))
+            }
+          } catch (error) {
+            if (!aliveRef.current) return
+            if (error !== null && typeof error === 'object' && error.name === 'AbortError') return
+            setState((current) => ({ ...current, status: current.status === 'ready' ? 'ready' : 'error', error: messageOf(error) }))
+          }
+        }, [selected])
+
+        useEffect(() => {
+          aliveRef.current = true
+          void load()
+          const timer = setInterval(() => {
+            // A hidden page must not poll: the chat is read when the user looks at it.
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+            void load()
+          }, CHAT_POLL_MS)
+          return () => {
+            aliveRef.current = false
+            clearInterval(timer)
+            try {
+              abortRef.current?.abort?.()
+            } catch {
+              // Nothing left to cancel.
+            }
+          }
+        }, [load])
+
+        // Stay on the newest message unless the user scrolled up to read history.
+        useEffect(() => {
+          const scroller = scrollerRef.current
+          if (scroller === null || !stick) return
+          scroller.scrollTop = scroller.scrollHeight
+        }, [state.messages, stick])
+
+        const send = useCallback(async () => {
+          const text = draft.trim()
+          if (text === '' || sendState.status === 'sending' || state.room === null) return
+          setSendState({ status: 'sending', error: null, note: null })
+          try {
+            await sendRoomChat(state.room.roomId, text)
+            setDraft('')
+            setSendState({ status: 'idle', error: null, note: t('chat.sent') })
+            setStick(true)
+            setTimeout(() => {
+              void load()
+            }, 350)
+          } catch (error) {
+            setSendState({ status: 'idle', error: messageOf(error), note: null })
+          }
+        }, [draft, sendState.status, state.room, t, load])
+
+        const hostLabel = state.room === null
+          ? ''
+          : state.room.host === 'leader'
+            ? t('chat.hostLeader')
+            : t('chat.hostMember', { host: state.room.host })
+        const meta = state.room === null
+          ? ''
+          : t('chat.meta', {
+            room: state.room.roomId,
+            host: hostLabel,
+            rounds: String(state.room.rounds ?? 1),
+          })
+
+        const ghostButton = {
+          border: `1px solid ${C.border}`,
+          borderRadius: '6px',
+          background: 'transparent',
+          color: C.label1,
+          cursor: 'pointer',
+          padding: '3px 10px',
+          fontSize: '11px',
+        }
+        const roomSelect = state.rooms.length === 0
+          ? null
+          : h('select', {
+            value: selected,
+            'aria-label': t('chat.select'),
+            onChange: (event) => {
+              setSelected(event.target.value)
+              setState((current) => ({ ...current, messages: [], room: null }))
+              setStick(true)
+            },
+            style: {
+              marginLeft: 'auto',
+              maxWidth: '260px',
+              background: C.layer1,
+              color: C.label1,
+              border: `1px solid ${C.border}`,
+              borderRadius: '6px',
+              padding: '4px 8px',
+              fontSize: '12px',
+            },
+          }, state.rooms.map((room) => h('option', { key: room.roomId, value: room.roomId },
+            `${room.roomId} · ${t('chat.members', { count: String(room.memberCount ?? 0) })}`)))
+
+        const rows = state.messages.map((message) => {
+          const mine = message.role === 'user'
+          const bubble = h('div', {
+            style: {
+              maxWidth: '76%',
+              background: mine ? C.layer2 : C.layer1,
+              border: `1px solid ${mine ? C.brand : C.border}`,
+              borderRadius: mine ? '12px 12px 2px 12px' : '2px 12px 12px 12px',
+              padding: '9px 12px',
+              color: C.label1,
+              fontSize: '13px',
+              lineHeight: 1.65,
+              whiteSpace: 'pre-wrap',
+              overflowWrap: 'anywhere',
+            },
+          }, message.text)
+          const nameLine = h('div', {
+            style: { display: 'flex', alignItems: 'baseline', gap: '6px', marginBottom: '3px', color: C.label2, fontSize: '11px' },
+          },
+          h('span', null, mine ? t('chat.you') : (message.speaker ?? t('chat.leader'))),
+          message.host === true ? h('span', { style: { color: C.brand } }, `· ${t('chat.hostTag')}`) : null,
+          h('span', null, chatClock(message.time)))
+          const avatar = mine
+            ? null
+            : h('div', {
+              'aria-hidden': 'true',
+              style: {
+                flex: '0 0 28px',
+                width: '28px',
+                height: '28px',
+                borderRadius: '50%',
+                background: C.layer2,
+                border: `1px solid ${message.host === true ? C.brand : C.border}`,
+                color: C.label2,
+                fontSize: '12px',
+                fontWeight: 600,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                alignSelf: 'flex-start',
+              },
+            }, String(message.speaker ?? 'A').slice(0, 1).toUpperCase())
+          return h('div', {
+            key: message.id,
+            role: 'listitem',
+            style: { display: 'flex', justifyContent: mine ? 'flex-end' : 'flex-start', gap: '8px', marginBottom: '12px' },
+          }, avatar, h('div', { style: { minWidth: 0 } }, nameLine, bubble))
+        })
+
+        const body = state.status === 'error' && state.messages.length === 0
+          ? h('div', { style: { color: C.error, fontSize: '12px', padding: '12px 0' } },
+            h('div', null, t('chat.error', { message: state.error ?? '' })),
+            h('button', {
+              type: 'button',
+              onClick: () => {
+                void load()
+              },
+              style: { ...ghostButton, marginTop: '8px' },
+            }, t('chat.retry')))
+          : state.rooms.length === 0
+            ? h('div', { style: { color: C.label2, fontSize: '12px', padding: '12px 0' } }, t('chat.noRooms'))
+            : state.messages.length === 0
+              ? h('div', { style: { color: C.label2, fontSize: '12px', padding: '12px 0' } },
+                state.status === 'loading' ? t('chat.loading') : t('chat.empty'))
+              : rows
+
+        return h('div', {
+          style: {
+            height: '100%',
+            minHeight: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            background: C.base,
+            color: C.label1,
+            fontSize: '13px',
+            paddingTop: 'var(--dsh-frame-top-clearance, 48px)',
+            boxSizing: 'border-box',
+          },
+        },
+        h('div', { style: { display: 'flex', alignItems: 'baseline', gap: '10px', padding: '12px 16px 4px', flexWrap: 'wrap' } },
+          h('div', { style: { fontSize: '16px', fontWeight: 600, color: C.label1 } }, t('chat.title')),
+          h('div', { style: { color: C.label2, fontSize: '11px' } }, meta),
+          h('button', {
+            type: 'button',
+            onClick: () => {
+              void load()
+            },
+            style: { ...ghostButton, marginLeft: 'auto' },
+          }, t('chat.refresh')),
+          roomSelect),
+        h('div', { style: { padding: '0 16px 8px', color: C.label2, fontSize: '11px' } }, t('chat.subtitle')),
+        state.room !== null
+          ? h('div', { style: { padding: '0 16px 8px', color: C.label2, fontSize: '11px' } },
+            t('chat.hint', { rounds: String(state.room.rounds ?? 1) }))
+          : null,
+        state.warnings.length > 0
+          ? h('div', { style: { padding: '0 16px 8px', color: C.warn, fontSize: '11px' } },
+            state.warnings.join(' · ').slice(0, 240))
+          : null,
+        h('div', {
+          ref: scrollerRef,
+          role: 'log',
+          'aria-live': 'polite',
+          onScroll: (event) => {
+            const element = event.currentTarget
+            setStick(element.scrollHeight - element.scrollTop - element.clientHeight < 96)
+          },
+          style: { flex: '1 1 auto', minHeight: 0, overflow: 'auto', padding: '6px 16px 12px' },
+        }, body),
+        state.error !== null && state.messages.length > 0
+          ? h('div', { style: { padding: '0 16px 6px', color: C.error, fontSize: '11px' } },
+            t('chat.error', { message: state.error }))
+          : null,
+        h('div', { style: { borderTop: `1px solid ${C.border}`, padding: '10px 16px 14px', display: 'flex', gap: '8px', alignItems: 'flex-end' } },
+          h('textarea', {
+            value: draft,
+            rows: 2,
+            placeholder: t('chat.placeholder'),
+            'aria-label': t('chat.placeholder'),
+            onChange: (event) => {
+              setDraft(event.target.value)
+              if (sendState.note !== null || sendState.error !== null) setSendState({ status: 'idle', error: null, note: null })
+            },
+            onKeyDown: (event) => {
+              if (event.key === 'Enter' && event.shiftKey !== true) {
+                event.preventDefault()
+                void send()
+              }
+            },
+            style: {
+              flex: '1 1 auto',
+              minHeight: '44px',
+              maxHeight: '120px',
+              resize: 'none',
+              background: C.layer1,
+              color: C.label1,
+              border: `1px solid ${C.border}`,
+              borderRadius: '10px',
+              padding: '8px 10px',
+              fontSize: '13px',
+              lineHeight: 1.5,
+              boxSizing: 'border-box',
+            },
+          }),
+          h('button', {
+            type: 'button',
+            onClick: () => {
+              void send()
+            },
+            disabled: sendState.status === 'sending' || state.room === null || draft.trim() === '',
+            style: {
+              border: `1px solid ${C.brand}`,
+              borderRadius: '10px',
+              background: 'transparent',
+              color: C.label1,
+              cursor: 'pointer',
+              padding: '10px 16px',
+              fontSize: '13px',
+              fontWeight: 600,
+              opacity: sendState.status === 'sending' || draft.trim() === '' ? 0.55 : 1,
+            },
+          }, sendState.status === 'sending' ? t('chat.sending') : t('chat.send'))),
+        sendState.error !== null
+          ? h('div', { style: { padding: '8px 16px 10px', color: C.error, fontSize: '11px' } }, sendState.error)
+          : null,
+        sendState.note !== null
+          ? h('div', { style: { padding: '8px 16px 10px', color: C.label2, fontSize: '11px' } }, sendState.note)
+          : null)
+      }
+    }
+
+    // ------------------------------------------------- subagent manage page
+
+    /** Sidebar id/order of the 子代理 page: beside 曦薇团队 (25) and 群聊 (26). */
+    const SUBAGENT_PANEL_ID = 'xiwei-subagents'
+    const SUBAGENT_PANEL_ORDER = 27
+
+    /** The management list is not a live transcript: a slow poll is enough. */
+    const SUBAGENT_POLL_MS = 20000
+
+    /** `/api/fleet-ui/subagents` — GET lists the tree, POST stops or deletes one row. */
+    const SUBAGENTS_API = 'api/fleet-ui/subagents'
+
+    /** Status → dot colour; `detached`/`offline` are not the user's problem to fix. */
+    const SUBAGENT_DOT = { running: C.success, idle: C.warn, detached: C.error, offline: C.idle }
+
+    /** The `sidebar.panellist` glyph: a small tree of three nodes. */
+    function SubagentListGlyph(props) {
+      const size = typeof props?.size === 'number' ? props.size : 16
+      return h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+      },
+      h('rect', { x: '1.5', y: '2', width: '5', height: '4', rx: '1' }),
+      h('rect', { x: '9.5', y: '10', width: '5', height: '4', rx: '1' }),
+      h('path', { d: 'M4 6v3.5a2 2 0 0 0 2 2h3.5' }))
+    }
+
+    /** GET the subagent list for one tree root. */
+    async function fetchSubagents(rootSessionId, signal) {
+      const query = typeof rootSessionId === 'string' && rootSessionId !== ''
+        ? `?root=${encodeURIComponent(rootSessionId)}`
+        : ''
+      const response = await fetch(`${SUBAGENTS_API}${query}`, { method: 'GET', signal })
+      let payload = null
+      try {
+        payload = await response.json()
+      } catch {
+        // The caller's status line stays the diagnostic.
+      }
+      if (!response.ok || payload?.ok !== true) {
+        throw new Error(payload?.error?.message ?? `HTTP ${String(response.status)}`)
+      }
+      return payload
+    }
+
+    /** POST one stop/delete against a single subagent row. */
+    async function postSubagentAction(payload) {
+      const response = await fetch(SUBAGENTS_API, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      let body = null
+      try {
+        body = await response.json()
+      } catch {
+        // The caller's status line stays the diagnostic.
+      }
+      if (!response.ok || body?.ok !== true) {
+        throw new Error(body?.error?.message ?? `HTTP ${String(response.status)}`)
+      }
+      return body
+    }
+
+    /**
+     * The 子代理 page: every subagent of the current tree, newest activity first.
+     *
+     * Row actions are deliberately asymmetric. 「停止」 maps to
+     * `subagents.interrupt`, which stops the current turn and keeps the child
+     * resident and continuable. 「删除」 removes the log from disk, so it is
+     * enabled only for a row this process does not hold — the kernel has no
+     * single-child detach, and deleting a held log corrupts or resurrects it.
+     * The page states both limits instead of pretending the button can remove a
+     * row from the parent's append-only catalog.
+     */
+    function makeSubagentPanel(ctx) {
+      const t = createTranslator(ctx)
+      return function SubagentPanel() {
+        const [state, setState] = useState({
+          status: 'loading',
+          rows: [],
+          counts: {},
+          warnings: [],
+          rootId: '',
+          error: null,
+          updatedAt: 0,
+        })
+        /** `{ action: 'stop'|'delete', row } | null` — the confirmation dialog. */
+        const [dialog, setDialog] = useState(null)
+        const [busyId, setBusyId] = useState('')
+        const [note, setNote] = useState(null)
+        const abortRef = useRef(null)
+        const aliveRef = useRef(true)
+
+        const rootId = currentSessionIdOf(ctx)
+
+        const load = useCallback(async () => {
+          try {
+            abortRef.current?.abort?.()
+          } catch {
+            // An already-settled controller is fine.
+          }
+          let controller = null
+          try {
+            controller = typeof AbortController === 'function' ? new AbortController() : null
+          } catch {
+            controller = null
+          }
+          abortRef.current = controller
+          try {
+            const payload = await fetchSubagents(rootId, controller?.signal)
+            if (!aliveRef.current) return
+            setState({
+              status: 'ready',
+              rows: Array.isArray(payload.rows) ? payload.rows : [],
+              counts: payload.counts ?? {},
+              warnings: Array.isArray(payload.warnings) ? payload.warnings : [],
+              rootId: typeof payload.rootId === 'string' ? payload.rootId : '',
+              error: null,
+              updatedAt: Number.isFinite(payload.generatedAt) ? payload.generatedAt : Date.now(),
+            })
+          } catch (error) {
+            if (!aliveRef.current) return
+            if (error !== null && typeof error === 'object' && error.name === 'AbortError') return
+            setState((current) => ({ ...current, status: current.status === 'ready' ? 'ready' : 'error', error: messageOf(error) }))
+          }
+        }, [rootId])
+
+        useEffect(() => {
+          aliveRef.current = true
+          void load()
+          const timer = setInterval(() => {
+            // A hidden page must not poll: the list is read when the user looks at it.
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+            void load()
+          }, SUBAGENT_POLL_MS)
+          return () => {
+            aliveRef.current = false
+            clearInterval(timer)
+            try {
+              abortRef.current?.abort?.()
+            } catch {
+              // Nothing left to cancel.
+            }
+          }
+        }, [load])
+
+        const run = useCallback(async (action, row) => {
+          setBusyId(row.id)
+          setNote(null)
+          try {
+            const payload = { action, sessionId: row.id }
+            if (state.rootId !== '') payload.rootSessionId = state.rootId
+            if (action === 'delete') payload.confirm = true
+            const result = await postSubagentAction(payload)
+            setNote({ kind: 'ok', text: result?.note ?? t('subagent.done') })
+            setDialog(null)
+            await load()
+          } catch (error) {
+            setNote({ kind: 'error', text: t('subagent.actionError', { message: messageOf(error) }) })
+          } finally {
+            setBusyId('')
+          }
+        }, [state.rootId, t, load])
+
+        const ghostButton = {
+          border: `1px solid ${C.border}`,
+          borderRadius: '6px',
+          background: 'transparent',
+          color: C.label1,
+          cursor: 'pointer',
+          padding: '3px 10px',
+          fontSize: '11px',
+        }
+
+        const rowOf = (row) => {
+          const busy = busyId === row.id
+          const stopDisabled = busy
+          const deleteDisabled = busy || row.deletable !== true
+          const dot = SUBAGENT_DOT[row.status] ?? C.idle
+          const meta = [
+            `${row.mode}`,
+            row.status,
+            formatClock(row.lastActiveAt),
+            row.parentId === undefined ? '' : `${t('subagent.parent')} ${shortLabel(row.parentId)}`,
+          ].filter((part) => part !== '').join(' · ')
+          return h('div', {
+            key: row.id,
+            role: 'listitem',
+            style: {
+              borderBottom: `1px solid ${C.border}`,
+              padding: '9px 14px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '4px',
+            },
+          },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 } },
+            h('span', {
+              'aria-label': row.status,
+              style: { width: '8px', height: '8px', borderRadius: '999px', background: dot, flex: '0 0 auto' },
+            }),
+            h('span', {
+              title: row.label,
+              style: { color: C.label1, fontWeight: 600, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+            }, row.label),
+            h('span', { style: { color: C.label2, fontSize: '11px', flex: '0 0 auto' } }, shortLabel(row.id)),
+            h('span', { style: { flex: '1 1 auto' } }),
+            h('button', {
+              type: 'button',
+              disabled: stopDisabled,
+              title: t('subagent.stopHint'),
+              onClick: () => setDialog({ action: 'stop', row }),
+              style: { ...ghostButton, opacity: stopDisabled ? 0.5 : 1 },
+            }, busy ? t('subagent.acting') : t('subagent.stop')),
+            h('button', {
+              type: 'button',
+              disabled: deleteDisabled,
+              title: row.deletable === true ? t('subagent.deleteHint') : (row.deleteWarning ?? t('subagent.deleteBlocked')),
+              onClick: () => setDialog({ action: 'delete', row }),
+              style: {
+                ...ghostButton,
+                border: `1px solid ${row.deletable === true ? C.border : C.border2}`,
+                color: row.deletable === true ? C.error : C.label2,
+                opacity: deleteDisabled ? 0.5 : 1,
+                cursor: deleteDisabled ? 'default' : 'pointer',
+              },
+            }, t('subagent.delete'))),
+          h('div', { style: { color: C.label2, fontSize: '11px', overflowWrap: 'anywhere' } }, meta),
+          row.diagnostic !== undefined
+            ? h('div', { style: { color: C.error, fontSize: '11px' } }, t('subagent.diagnostic', { reason: row.diagnostic }))
+            : null,
+          row.preview !== undefined && row.preview !== ''
+            ? h('div', { style: { color: C.label2, fontSize: '11px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, row.preview)
+            : (row.title !== undefined ? h('div', { style: { color: C.label2, fontSize: '11px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, row.title) : null),
+          row.deletable !== true && row.deleteWarning !== undefined
+            ? h('div', { style: { color: C.warn, fontSize: '10.5px' } }, row.deleteWarning)
+            : null)
+        }
+
+        const rows = state.rows.map(rowOf)
+        const meta = state.status === 'ready'
+          ? t('subagent.meta', {
+            total: String(state.counts.total ?? state.rows.length),
+            running: String(state.counts.running ?? 0),
+            deletable: String(state.counts.deletable ?? 0),
+          })
+          : ''
+
+        const dialogBox = dialog === null
+          ? null
+          : h('div', {
+            role: 'dialog',
+            'aria-modal': 'true',
+            style: {
+              position: 'fixed',
+              inset: 0,
+              background: C.overlay,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              zIndex: 200,
+            },
+          },
+          h('div', {
+            style: {
+              background: C.layer1,
+              border: `1px solid ${C.border}`,
+              borderRadius: '10px',
+              padding: '18px 20px',
+              maxWidth: '420px',
+              width: 'calc(100% - 48px)',
+              color: C.label1,
+              boxShadow: '0 12px 32px rgba(0, 0, 0, 0.28)',
+            },
+          },
+          h('div', { style: { fontSize: '14px', fontWeight: 600, marginBottom: '8px' } },
+            dialog.action === 'delete' ? t('subagent.deleteTitle') : t('subagent.stopTitle')),
+          h('div', { style: { fontSize: '12px', lineHeight: 1.7, color: C.label2, whiteSpace: 'pre-wrap' } },
+            dialog.action === 'delete'
+              ? t('subagent.deleteBody', { name: dialog.row.label })
+              : t('subagent.stopBody', { name: dialog.row.label })),
+          h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '16px' } },
+            h('button', {
+              type: 'button',
+              onClick: () => setDialog(null),
+              style: ghostButton,
+            }, t('subagent.cancel')),
+            h('button', {
+              type: 'button',
+              disabled: busyId !== '',
+              onClick: () => {
+                void run(dialog.action, dialog.row)
+              },
+              style: {
+                ...ghostButton,
+                border: `1px solid ${C.brand}`,
+                color: C.label1,
+                fontWeight: 600,
+                opacity: busyId === '' ? 1 : 0.55,
+              },
+            }, busyId === '' ? t('subagent.confirm') : t('subagent.acting')))))
+
+        return h('div', {
+          style: {
+            height: '100%',
+            minHeight: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            background: C.base,
+            color: C.label1,
+            fontSize: '13px',
+            paddingTop: 'var(--dsh-frame-top-clearance, 48px)',
+            boxSizing: 'border-box',
+          },
+        },
+        h('div', { style: { display: 'flex', alignItems: 'baseline', gap: '10px', padding: '12px 14px 6px', flexWrap: 'wrap' } },
+          h('div', { style: { fontSize: '16px', fontWeight: 600 } }, t('subagent.title')),
+          h('div', { style: { color: C.label2, fontSize: '11px' } }, meta),
+          h('span', { style: { flex: '1 1 auto' } }),
+          h('button', {
+            type: 'button',
+            onClick: () => {
+              void load()
+            },
+            style: ghostButton,
+          }, t('subagent.refresh'))),
+        h('div', { style: { padding: '0 14px 8px', color: C.label2, fontSize: '11px' } }, t('subagent.subtitle')),
+        h('div', { style: { padding: '0 14px 8px', color: C.warn, fontSize: '11px', lineHeight: 1.6 } }, t('subagent.limit')),
+        state.warnings.length > 0
+          ? h('div', { style: { padding: '0 14px 8px', color: C.warn, fontSize: '11px' } },
+            t('subagent.warnings', { message: state.warnings.join(' · ').slice(0, 240) }))
+          : null,
+        note !== null
+          ? h('div', { style: { padding: '0 14px 8px', color: note.kind === 'ok' ? C.success : C.error, fontSize: '11px' } }, note.text)
+          : null,
+        state.status === 'error' && state.rows.length === 0
+          ? h('div', { style: { padding: '12px 14px', color: C.error, fontSize: '12px' } },
+            h('div', null, t('subagent.error', { message: state.error ?? '' })),
+            h('button', {
+              type: 'button',
+              onClick: () => {
+                void load()
+              },
+              style: { ...ghostButton, marginTop: '8px' },
+            }, t('subagent.retry')))
+          : state.rows.length === 0
+            ? h('div', { style: { padding: '12px 14px', color: C.label2, fontSize: '12px' } },
+              state.status === 'loading' ? t('subagent.loading') : t('subagent.empty'))
+            : h('div', {
+              role: 'list',
+              'aria-label': t('subagent.title'),
+              style: { flex: '1 1 auto', minHeight: 0, overflow: 'auto' },
+            }, rows),
+        dialogBox)
+      }
+    }
+
+    /** The first 8 characters of an id, or the whole short one. */
+    function shortLabel(id) {
+      if (typeof id !== 'string') return ''
+      return id.length > 8 ? `${id.slice(0, 8)}…` : id
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
@@ -3399,6 +4650,49 @@ window.__ModuleLoader__.load({
           key: TEAM_PANEL_ID,
           locale: NS,
         }, makeTeamPanel(ctx))))))
+        // 2b) The room-chat page: one room read as a group chat, with a composer
+        //     that speaks into the leader Session. Same sidebar mechanism, its own id.
+        const chatLabelOf = () => {
+          try {
+            return ctx.locale.bind(NS)('chat.panel')
+          } catch {
+            return ZH['chat.panel']
+          }
+        }
+        guard('room-chat-entry', () => ctx.slots.inject('sidebar.panellist', () => guard('room-chat-entry-register', () => claimSeat('room-chat-entry', () => ctx.slots.register({
+          name: 'sidebar.panellist',
+          id: CHAT_PANEL_ID,
+          order: CHAT_PANEL_ORDER,
+          locale: NS,
+          label: chatLabelOf,
+        }, RoomChatGlyph)))))
+        guard('room-chat-panel', () => ctx.slots.inject('main', () => guard('room-chat-panel-register', () => claimSeat('room-chat-panel', () => ctx.slots.register({
+          name: 'main',
+          key: CHAT_PANEL_ID,
+          locale: NS,
+        }, makeRoomChatPanel(ctx))))))
+        // 2c) The 子代理 page: one row per subagent of the current tree, newest
+        //     activity first, with a stop (interrupt) and a delete (log removal)
+        //     action. The delete is disabled for any live row on purpose.
+        const subagentLabelOf = () => {
+          try {
+            return ctx.locale.bind(NS)('subagent.panel')
+          } catch {
+            return ZH['subagent.panel']
+          }
+        }
+        guard('subagent-entry', () => ctx.slots.inject('sidebar.panellist', () => guard('subagent-entry-register', () => claimSeat('subagent-entry', () => ctx.slots.register({
+          name: 'sidebar.panellist',
+          id: SUBAGENT_PANEL_ID,
+          order: SUBAGENT_PANEL_ORDER,
+          locale: NS,
+          label: subagentLabelOf,
+        }, SubagentListGlyph)))))
+        guard('subagent-panel', () => ctx.slots.inject('main', () => guard('subagent-panel-register', () => claimSeat('subagent-panel', () => ctx.slots.register({
+          name: 'main',
+          key: SUBAGENT_PANEL_ID,
+          locale: NS,
+        }, makeSubagentPanel(ctx))))))
         // 3) The floating panel: `shell.overlay` renders into the app frame with
         //    NO backdrop. It carries its own always-on handle, keeps
         //    `pointer-events: none` on nothing but its two children, and toggles
@@ -3420,7 +4714,7 @@ window.__ModuleLoader__.load({
         }, makeTeamRowBadge(ctx))))))
         // `conversation.view` id `fleet` remains dsh-context's; we never shadow it,
         // and the old `team` tab was removed at the user's request.
-        if (failures.length > 0) console.warn('[dsh-xw-fleet] seats failed:', failures)
+        if (failures.length > 0) console.warn('[dsh-fleet-ui] seats failed:', failures)
       },
       /**
        * Test seam only: the headless smoke test drives the components and the
@@ -3430,8 +4724,16 @@ window.__ModuleLoader__.load({
       components: {
         FleetView,
         makeTeamPanel,
+        makeRoomChatPanel,
+        makeSubagentPanel,
+        fetchSubagents,
+        postSubagentAction,
+        fetchRoomChat,
+        sendRoomChat,
+        chatClock,
         makeTeamOverlay,
         makeTeamRowBadge,
+        manageTargetOf,
         teamBadgeOf,
         selectTeamPanel,
         currentSessionIdOf,
