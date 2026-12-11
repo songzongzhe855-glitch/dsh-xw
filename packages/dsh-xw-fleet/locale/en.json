@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Xiwei team (Team panel)",
-    "description": "Floating team panel + pinnable sidebar page + leader-row badge + page-level management dialog: three-level tree, short names, agent-preset tags, current-Session highlight; the fleet tab stays dsh-context's."
+    "description": "Floating team panel + pinnable sidebar page + leader-row badge + page-level management dialog: three-level tree, short names, agent-preset tags, current-Session highlight; the floating panel, the team page and the room-chat page all manage members directly; the fleet tab stays dsh-context's."
   },
   "fleetUi": {
     "tab.fleet": "Fleet",
@@ -169,6 +169,8 @@
     "common.unknown": "unknown",
     "chat.panel": "Room chat",
     "chat.glyphTip": "Room chat",
+    "chat.roster": "Room members",
+    "chat.memberTag": "Member",
     "chat.title": "Room chat",
     "chat.subtitle": "The whole room like a group chat: your messages on the right, agents on the left, the host wraps up.",
     "chat.meta": "{room} · host {host} · up to {rounds} round(s)",

@@ -1,6 +1,6 @@
 {
   "name": "dsh-xw-agents",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "The Xiwei agents bundle: rooms and dispatching for a leader and its first-level agents, plus the floating team panel with a subagent management page, the session role badge with a mode-migration entry, the per-session plugin page with a prompt-source gate, the plugin health check and the usage ledger, each switchable as its own row.",
   "license": "MIT",
   "author": "xiwei",
@@ -51,11 +51,11 @@
     }
   },
   "dependencies": {
-    "dsh-xw-fleet": "0.3.0",
-    "dsh-xw-team": "0.3.0",
-    "dsh-xw-plugins": "0.3.0",
-    "dsh-xw-doctor": "0.3.0",
-    "dsh-xw-usage": "0.3.0",
-    "dsh-xw-screen": "0.3.0"
+    "dsh-xw-fleet": "0.3.1",
+    "dsh-xw-team": "0.3.1",
+    "dsh-xw-plugins": "0.3.1",
+    "dsh-xw-doctor": "0.3.1",
+    "dsh-xw-usage": "0.3.1",
+    "dsh-xw-screen": "0.3.1"
   }
 }

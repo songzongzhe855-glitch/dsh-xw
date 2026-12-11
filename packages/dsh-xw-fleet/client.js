@@ -261,6 +261,8 @@ window.__ModuleLoader__.load({
       'common.unknown': '未知',
       'chat.panel': '群聊',
       'chat.glyphTip': '房间群聊',
+      'chat.roster': '房间成员',
+      'chat.memberTag': '成员',
       'chat.title': '房间群聊',
       'chat.subtitle': '像微信群一样看整个房间：你发的在右边，代理说的在左边，主持人最后收尾。',
       'chat.meta': '{room} · 主持人 {host} · 最多 {rounds} 轮',
@@ -480,6 +482,8 @@ window.__ModuleLoader__.load({
       'common.unknown': 'unknown',
       'chat.panel': 'Room chat',
       'chat.glyphTip': 'Room chat',
+      'chat.roster': 'Room members',
+      'chat.memberTag': 'Member',
       'chat.title': 'Room chat',
       'chat.subtitle': 'The whole room like a group chat: your messages on the right, agents on the left, the host wraps up.',
       'chat.meta': '{room} · host {host} · up to {rounds} round(s)',
@@ -3025,6 +3029,374 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * The 「管理」 button a roster row carries (0.7.0).
+     *
+     * One button, three surfaces: the floating panel, the 团队 page and the
+     * 群聊 page's room roster. Both pointerdown and click stop propagation, so
+     * opening the dialog can never trigger the row's own "open this Session"
+     * click underneath it.
+     * @param {(key: string, params?: object) => string} t - translator.
+     * @param {() => void} onOpen - opens the shared manage dialog for that row.
+     * @returns the button element.
+     */
+    function manageButtonOf(t, onOpen) {
+      return h('button', {
+        type: 'button',
+        title: t('team.manage'),
+        'aria-label': t('team.manage'),
+        onPointerDown: (event) => {
+          event.stopPropagation()
+        },
+        onKeyDown: (event) => {
+          // Keep Enter/Space on this button from reaching the row's own
+          // keyboard opener; the modal is the only thing it may open.
+          event.stopPropagation()
+        },
+        onClick: (event) => {
+          event.stopPropagation()
+          onOpen()
+        },
+        style: {
+          background: 'transparent',
+          border: `1px solid ${C.border}`,
+          borderRadius: '6px',
+          color: C.label2,
+          cursor: 'pointer',
+          flex: '0 0 auto',
+          fontSize: '11px',
+          lineHeight: '1.4',
+          minHeight: '24px',
+          padding: '2px 8px',
+        },
+      }, t('team.manage'))
+    }
+
+    /**
+     * The management dialog body — extracted from the floating panel at 0.7.0
+     * so all three surfaces (浮框 / 团队页 / 群聊页) share ONE implementation.
+     *
+     * Pure render: every piece of state and every callback arrives from
+     * `useTeamManage`; the only network call is the injected `run`.
+     * @param {object} view - see `useTeamManage`'s return shape.
+     * @returns {object|null} the portaled modal element, or null when closed.
+     */
+    function renderTeamManageModal(view) {
+      const t = view.t
+      const dialog = view.dialog
+      if (dialog === null || dialog === undefined) return null
+      const node = dialog.node ?? {}
+      const name = rowNameOf(node)
+      const close = view.close
+      const go = view.go
+      const run = view.run
+      const busy = view.busy === true
+      const form = view.form
+      const setForm = view.setForm
+      const actionError = view.actionError
+      const actionOk = view.actionOk
+      const disabled = busy
+      const button = (label, onClick, tone = 'default') => h('button', {
+        type: 'button',
+        disabled,
+        onClick: (event) => {
+          event.stopPropagation()
+          if (!disabled) onClick()
+        },
+        style: {
+          alignItems: 'center',
+          background: 'transparent',
+          border: `1px solid ${tone === 'danger' ? C.error : tone === 'primary' ? C.brand : C.border}`,
+          borderRadius: '8px',
+          color: tone === 'danger' ? C.error : tone === 'primary' ? C.brand : C.label1,
+          cursor: disabled ? 'default' : 'pointer',
+          display: 'flex',
+          fontSize: '13px',
+          fontWeight: tone === 'primary' ? 600 : 400,
+          justifyContent: 'flex-start',
+          minHeight: '36px',
+          opacity: disabled ? 0.55 : 1,
+          padding: '0 14px',
+          textAlign: 'left',
+          width: '100%',
+        },
+      }, label)
+      const fieldStyle = {
+        background: C.base,
+        border: `1px solid ${C.border}`,
+        borderRadius: '8px',
+        boxSizing: 'border-box',
+        color: C.label1,
+        fontFamily: 'inherit',
+        fontSize: '13px',
+        padding: '8px 10px',
+        width: '100%',
+      }
+      const labeled = (text, control) => h('label', {
+        style: { color: C.label2, display: 'flex', flexDirection: 'column', fontSize: '12px', gap: '6px', marginBottom: '12px' },
+      }, h('span', null, text), control)
+      const hint = (text) => h('p', { style: { color: C.label1, fontSize: '13px', lineHeight: '1.6', margin: '0 0 14px' } }, text)
+      const target = manageTargetOf(view.rooms, node)
+
+      let dialogBody
+      let dialogFooter
+      if (actionOk !== null) {
+        dialogBody = h(Fragment, null,
+          h('div', { style: { color: C.success, fontSize: '12px', fontWeight: 600, marginBottom: '8px' } }, t('team.okTitle')),
+          h('div', { style: { color: C.label1, fontSize: '13px', lineHeight: '1.6', wordBreak: 'break-word' } }, t('team.actionDone', { message: actionOk })))
+        dialogFooter = [button(t('team.done'), close, 'primary')]
+      } else if (actionError !== null) {
+        dialogBody = h(Fragment, null,
+          h('div', { style: { color: C.error, fontSize: '12px', fontWeight: 600, marginBottom: '8px' } }, t('team.errTitle')),
+          h('div', { style: { color: C.label1, fontSize: '13px', lineHeight: '1.6', wordBreak: 'break-word' } }, t('team.actionError', { message: actionError })))
+        dialogFooter = [button(t('team.retry'), () => go(dialog.kind), 'primary'), button(t('team.cancel'), close)]
+      } else if (dialog.kind === 'menu') {
+        const top = []
+        if (node.role === 'member') top.push(button(t('team.promote'), () => go('promote'), 'primary'))
+        top.push(button(t('team.dispatch'), () => go('dispatch'), 'primary'))
+        if (node.role === 'leader' || node.role === 'solo') top.push(button(t('team.spawn'), () => go('spawn')))
+        dialogBody = h(Fragment, null,
+          h('p', { style: { color: C.label2, fontSize: '12px', margin: '0 0 12px' } }, t('team.managePick')),
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } }, top),
+          h('div', { style: { color: C.error, fontSize: '11px', margin: '14px 0 8px' } }, t('team.dangerZone')),
+          button(t('team.stop'), () => go('interrupt'), 'danger'))
+        dialogFooter = [button(t('team.cancel'), close)]
+      } else if (dialog.kind === 'promote') {
+        dialogBody = hint(t('team.promoteHint', { name }))
+        dialogFooter = [
+          button(t('team.confirmPromote'), () => {
+            if (target === null) {
+              setActionError(t('team.noRoom'))
+              return
+            }
+            void run({ action: 'promote-agent', room: target.roomId, member: target.member })
+          }, 'primary'),
+          button(t('team.cancel'), close),
+        ]
+      } else if (dialog.kind === 'interrupt') {
+        dialogBody = hint(t('team.stopHint', { name }))
+        dialogFooter = [
+          button(t('team.confirmStop'), () => {
+            void run({ action: 'interrupt-agent', target: node.id })
+          }, 'danger'),
+          button(t('team.cancel'), close),
+        ]
+      } else if (dialog.kind === 'spawn') {
+        dialogBody = h(Fragment, null,
+          labeled(t('team.fieldName'), h('input', {
+            value: form.label,
+            onChange: (event) => setForm((current) => ({ ...current, label: event.target.value })),
+            style: fieldStyle,
+          })),
+          labeled(t('team.fieldTask'), h('textarea', {
+            value: form.task,
+            rows: 3,
+            onChange: (event) => setForm((current) => ({ ...current, task: event.target.value })),
+            style: { ...fieldStyle, resize: 'vertical' },
+          })))
+        dialogFooter = [
+          button(busy ? t('team.acting') : t('team.submit'), () => {
+            void run({
+              action: 'spawn-agent',
+              parent: node.id,
+              label: form.label.trim(),
+              task: form.task.trim(),
+            })
+          }, 'primary'),
+          button(t('team.cancel'), close),
+        ]
+      } else {
+        dialogBody = labeled(t('team.fieldTaskRequired'), h('textarea', {
+          value: form.task,
+          rows: 4,
+          onChange: (event) => setForm((current) => ({ ...current, task: event.target.value })),
+          style: { ...fieldStyle, resize: 'vertical' },
+        }))
+        dialogFooter = [
+          button(busy ? t('team.acting') : t('team.submit'), () => {
+            if (form.task.trim() === '') {
+              setActionError(t('team.fieldTaskRequired'))
+              return
+            }
+            void run({ action: 'dispatch-task', target: node.id, text: form.task.trim() })
+          }, 'primary'),
+          button(t('team.cancel'), close),
+        ]
+      }
+
+      const mask = h('div', {
+        'aria-hidden': 'true',
+        onClick: close,
+        style: { background: C.overlay, inset: 0, position: 'fixed', zIndex: 70 },
+      })
+      const surface = h('div', {
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': t('team.manageTitle', { name }),
+        onClick: (event) => event.stopPropagation(),
+        onPointerDown: (event) => event.stopPropagation(),
+        style: {
+          background: C.layer1,
+          border: `1px solid ${C.border2}`,
+          borderRadius: '12px',
+          boxSizing: 'border-box',
+          color: C.label1,
+          left: '50%',
+          maxHeight: 'min(80vh, 560px)',
+          overflow: 'auto',
+          padding: '16px',
+          position: 'fixed',
+          top: '50%',
+          transform: 'translate(-50%, -50%)',
+          width: 'min(400px, calc(100vw - 48px))',
+          zIndex: 71,
+        },
+      },
+      h('div', { style: { alignItems: 'center', display: 'flex', gap: '8px', marginBottom: '14px' } },
+        h('div', { style: { flex: '1 1 auto', fontSize: '15px', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, t('team.manageTitle', { name })),
+        h('button', {
+          type: 'button',
+          title: t('team.close'),
+          'aria-label': t('team.close'),
+          onClick: (event) => {
+            event.stopPropagation()
+            close()
+          },
+          style: { background: 'transparent', border: `1px solid ${C.border}`, borderRadius: '8px', color: C.label1, cursor: 'pointer', fontSize: '14px', height: '28px', lineHeight: '26px', padding: '0 10px' },
+        }, '×')),
+      dialogBody,
+      h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '16px' } }, dialogFooter))
+
+      return h(Overlay, null, mask, surface)
+    }
+
+    /**
+     * The manage dialog's state machine — the ONE implementation behind the
+     * floating panel, the 团队 page and the 群聊 page (0.7.0).
+     *
+     * `options.t` is the translator and `options.rooms` the roster used to
+     * resolve a row's room. The caller assigns its own loader to
+     * `reloadRef.current` after this hook, so a successful action refreshes
+     * whichever list that surface renders without this hook knowing about it.
+     * Success/error stay on screen inside the dialog; Esc and the mask close it.
+     * @param {{ t: Function, rooms: object[] }} options
+     * @returns {{ dialog: object|null, open: Function, close: Function,
+     *   go: Function, run: Function, reloadRef: object, busy: boolean,
+     *   modal: object|null }}
+     */
+    function useTeamManage(options) {
+      const t = options.t
+      const [dialog, setDialog] = useState(null)
+      const [form, setForm] = useState({ label: '', task: '' })
+      const [busy, setBusy] = useState(false)
+      const [actionError, setActionError] = useState(null)
+      const [actionOk, setActionOk] = useState(null)
+      /** The caller's roster loader; assigned after this hook returns. */
+      const reloadRef = useRef(null)
+
+      const close = () => {
+        setDialog(null)
+        setForm({ label: '', task: '' })
+        setActionError(null)
+        setActionOk(null)
+      }
+      const open = (node) => {
+        setActionError(null)
+        setActionOk(null)
+        setForm({ label: '', task: '' })
+        setDialog({ kind: 'menu', node })
+      }
+      const go = (kind) => {
+        setActionError(null)
+        setActionOk(null)
+        setDialog({ kind, node: dialog?.node })
+      }
+
+      /**
+       * Run one user-level team action through `/api/fleet-ui/action`.
+       * `dsh-agent-org` owns the room registry and the kernel transport, so this
+       * dialog never edits state itself: it asks the host and asks the caller to
+       * reload its roster.
+       */
+      const run = async (payload) => {
+        setBusy(true)
+        setActionError(null)
+        try {
+          const response = await fetch(ACTION_API, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(payload),
+          })
+          let answer = null
+          try {
+            answer = await response.json()
+          } catch {
+            // The error line below carries the diagnostic.
+          }
+          if (!response.ok || answer?.ok !== true) {
+            throw new Error(answer?.error?.message ?? `HTTP ${String(response.status)}`)
+          }
+          // Keep the dialog open with an explicit success state: the roster is
+          // refreshed underneath, and the user closes it when they have read
+          // the outcome (never a silent close on top of a slow action).
+          const result = answer?.result
+          let summary = 'OK'
+          if (typeof result === 'string' && result !== '') summary = result
+          else if (result !== null && typeof result === 'object') {
+            summary = typeof result.message === 'string' && result.message !== '' ? result.message : JSON.stringify(result)
+          }
+          setActionOk(String(summary).slice(0, 240))
+          const reload = reloadRef.current
+          if (typeof reload === 'function') await reload()
+        } catch (error) {
+          setActionError(messageOf(error))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      // The dialog owns Escape: capture + immediate stop, so a page or panel
+      // behind it never also reacts to the same key.
+      useEffect(() => {
+        if (dialog === null) return undefined
+        const onKeyDown = (event) => {
+          if (event.key !== 'Escape') return
+          event.stopImmediatePropagation?.()
+          event.stopPropagation()
+          if (typeof event.preventDefault === 'function') event.preventDefault()
+          setDialog(null)
+          setForm({ label: '', task: '' })
+          setActionError(null)
+          setActionOk(null)
+        }
+        window.addEventListener('keydown', onKeyDown, true)
+        return () => window.removeEventListener('keydown', onKeyDown, true)
+      }, [dialog])
+
+      return {
+        dialog,
+        open,
+        close,
+        go,
+        run,
+        reloadRef,
+        busy,
+        modal: renderTeamManageModal({
+          t,
+          rooms: options.rooms,
+          dialog,
+          form,
+          setForm,
+          busy,
+          actionError,
+          actionOk,
+          close,
+          go,
+          run,
+        }),
+      }
+    }
+
+    /**
      * The floating 「曦薇团队」 panel + its always-on handle.
      *
      * Non-modal by construction: `shell.overlay` renders into the app frame with
@@ -3039,12 +3411,9 @@ window.__ModuleLoader__.load({
       return function TeamOverlay() {
         const [, setTick] = useState(0)
         const [state, setState] = useState({ status: 'loading', rooms: [], error: null })
-        /** Open action sheet: `{ kind: 'menu'|'promote'|'spawn'|'dispatch'|'interrupt', node }`. */
-        const [dialog, setDialog] = useState(null)
-        const [form, setForm] = useState({ label: '', task: '' })
-        const [busy, setBusy] = useState(false)
-        const [actionError, setActionError] = useState(null)
-        const [actionOk, setActionOk] = useState(null)
+        // The manage dialog is shared with the 团队 and 群聊 pages: one state
+        // machine and one modal, three entry points (0.7.0).
+        const manage = useTeamManage({ t, rooms: state.rooms })
         const aliveRef = useRef(true)
         const abortRef = useRef(null)
         const open = isTeamOverlayOpen()
@@ -3141,46 +3510,9 @@ window.__ModuleLoader__.load({
           }
         }, [])
 
-        /**
-         * Run one user-level team action through `/api/fleet-ui/action`.
-         * `dsh-agent-org` owns the room registry and the kernel transport, so this
-         * panel never edits state itself: it asks the host and reloads the roster.
-         */
-        const runTeamAction = useCallback(async (payload) => {
-          setBusy(true)
-          setActionError(null)
-          try {
-            const response = await fetch(ACTION_API, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify(payload),
-            })
-            let answer = null
-            try {
-              answer = await response.json()
-            } catch {
-              // The error line below carries the diagnostic.
-            }
-            if (!response.ok || answer?.ok !== true) {
-              throw new Error(answer?.error?.message ?? `HTTP ${String(response.status)}`)
-            }
-            // Keep the modal open with an explicit success state: the roster is
-            // refreshed underneath, and the user closes it when they have read
-            // the outcome (never a silent close on top of a slow action).
-            const result = answer?.result
-            let summary = 'OK'
-            if (typeof result === 'string' && result !== '') summary = result
-            else if (result !== null && typeof result === 'object') {
-              summary = typeof result.message === 'string' && result.message !== '' ? result.message : JSON.stringify(result)
-            }
-            setActionOk(String(summary).slice(0, 240))
-            await load()
-          } catch (error) {
-            setActionError(messageOf(error))
-          } finally {
-            setBusy(false)
-          }
-        }, [load])
+        // The shared dialog refreshes this panel's roster after a successful
+        // action; the loader created above is hooked in once per render.
+        manage.reloadRef.current = load
 
         useEffect(() => {
           aliveRef.current = true
@@ -3200,37 +3532,20 @@ window.__ModuleLoader__.load({
         }, [load])
 
         // Esc closes the floating panel; capture phase so a focused composer does
-        // not swallow it. While the management modal is open, the modal owns Esc.
+        // not swallow it. While the shared management dialog is open, that dialog
+        // owns Esc (see `useTeamManage`), so this listener stands down.
         useEffect(() => {
           if (!open) return undefined
           const onKeyDown = (event) => {
             if (event.key !== 'Escape') return
-            if (dialog !== null) return
+            if (manage.dialog !== null) return
             event.stopPropagation()
             if (typeof event.preventDefault === 'function') event.preventDefault()
             setTeamOverlayOpen(false)
           }
           window.addEventListener('keydown', onKeyDown, true)
           return () => window.removeEventListener('keydown', onKeyDown, true)
-        }, [open, dialog])
-
-        // The management modal's own Escape: capture + immediate stop, so the
-        // panel's listener above never also closes the panel.
-        useEffect(() => {
-          if (dialog === null) return undefined
-          const onKeyDown = (event) => {
-            if (event.key !== 'Escape') return
-            event.stopImmediatePropagation?.()
-            event.stopPropagation()
-            if (typeof event.preventDefault === 'function') event.preventDefault()
-            setDialog(null)
-            setForm({ label: '', task: '' })
-            setActionError(null)
-            setActionOk(null)
-          }
-          window.addEventListener('keydown', onKeyDown, true)
-          return () => window.removeEventListener('keydown', onKeyDown, true)
-        }, [dialog])
+        }, [open, manage.dialog])
 
         const renderNode = (node, depth) => {
           if (node === null || typeof node !== 'object') return null
@@ -3283,231 +3598,13 @@ window.__ModuleLoader__.load({
               : null,
             h('span', { style: { color: C.label1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', flex: '0 1 auto' } }, rowNameOf(node)),
             presetTagOf(t, node),
-            h('button', {
-              type: 'button',
-              title: t('team.more'),
-              'aria-label': t('team.more'),
-              onPointerDown: (event) => {
-                event.stopPropagation()
-              },
-              onKeyDown: (event) => {
-                // Keep Enter/Space on this button from reaching the row's own
-                // keyboard opener; the modal is the only thing it may open.
-                event.stopPropagation()
-              },
-              onClick: (event) => {
-                event.stopPropagation()
-                setActionError(null)
-                setActionOk(null)
-                setForm({ label: '', task: '' })
-                setDialog({ kind: 'menu', node })
-              },
-              style: { background: 'transparent', border: `1px solid ${C.border}`, borderRadius: '6px', color: C.label2, cursor: 'pointer', flex: '0 0 auto', fontSize: '11px', lineHeight: '1.4', minHeight: '24px', padding: '2px 8px' },
-            }, t('team.manage')),
+            manageButtonOf(t, () => manage.open(node)),
             h('span', { style: { flex: '1 1 auto' } }),
             tokens === '' ? null : h('span', { style: { color: C.label2, fontSize: '10px', flex: '0 0 auto' } }, tokens)),
             children.length > 0 && isOpen ? children.map((child) => renderNode(child, depth + 1)) : null,
           )
         }
 
-        /**
-         * The management dialog for one roster row.
-         *
-         * A page-level centered modal (mask + dialog) instead of a cramped strip
-         * inside the 272px panel: 36px hit targets, a readable title
-         * 「管理 · 成员名」, primary / danger tones, labelled form fields, a
-         * disabled submit while the action runs, and the result kept on screen.
-         * Every control stops propagation, so opening it can never navigate the
-         * row; Esc and a mask click close it (the panel itself stays open).
-         */
-        const manageModal = dialog === null ? null : (() => {
-          const node = dialog.node ?? {}
-          const name = rowNameOf(node)
-          const close = () => {
-            setDialog(null)
-            setForm({ label: '', task: '' })
-            setActionError(null)
-            setActionOk(null)
-          }
-          const go = (kind) => {
-            setActionError(null)
-            setActionOk(null)
-            setDialog({ kind, node })
-          }
-          const disabled = busy === true
-          const button = (label, onClick, tone = 'default') => h('button', {
-            type: 'button',
-            disabled,
-            onClick: (event) => {
-              event.stopPropagation()
-              if (!disabled) onClick()
-            },
-            style: {
-              alignItems: 'center',
-              background: 'transparent',
-              border: `1px solid ${tone === 'danger' ? C.error : tone === 'primary' ? C.brand : C.border}`,
-              borderRadius: '8px',
-              color: tone === 'danger' ? C.error : tone === 'primary' ? C.brand : C.label1,
-              cursor: disabled ? 'default' : 'pointer',
-              display: 'flex',
-              fontSize: '13px',
-              fontWeight: tone === 'primary' ? 600 : 400,
-              justifyContent: 'flex-start',
-              minHeight: '36px',
-              opacity: disabled ? 0.55 : 1,
-              padding: '0 14px',
-              textAlign: 'left',
-              width: '100%',
-            },
-          }, label)
-          const fieldStyle = {
-            background: C.base,
-            border: `1px solid ${C.border}`,
-            borderRadius: '8px',
-            boxSizing: 'border-box',
-            color: C.label1,
-            fontFamily: 'inherit',
-            fontSize: '13px',
-            padding: '8px 10px',
-            width: '100%',
-          }
-          const labeled = (text, control) => h('label', {
-            style: { color: C.label2, display: 'flex', flexDirection: 'column', fontSize: '12px', gap: '6px', marginBottom: '12px' },
-          }, h('span', null, text), control)
-          const hint = (text) => h('p', { style: { color: C.label1, fontSize: '13px', lineHeight: '1.6', margin: '0 0 14px' } }, text)
-          const target = manageTargetOf(state.rooms, node)
-
-          let dialogBody
-          let dialogFooter
-          if (actionOk !== null) {
-            dialogBody = h(Fragment, null,
-              h('div', { style: { color: C.success, fontSize: '12px', fontWeight: 600, marginBottom: '8px' } }, t('team.okTitle')),
-              h('div', { style: { color: C.label1, fontSize: '13px', lineHeight: '1.6', wordBreak: 'break-word' } }, t('team.actionDone', { message: actionOk })))
-            dialogFooter = [button(t('team.done'), close, 'primary')]
-          } else if (actionError !== null) {
-            dialogBody = h(Fragment, null,
-              h('div', { style: { color: C.error, fontSize: '12px', fontWeight: 600, marginBottom: '8px' } }, t('team.errTitle')),
-              h('div', { style: { color: C.label1, fontSize: '13px', lineHeight: '1.6', wordBreak: 'break-word' } }, t('team.actionError', { message: actionError })))
-            dialogFooter = [button(t('team.retry'), () => go(dialog.kind), 'primary'), button(t('team.cancel'), close)]
-          } else if (dialog.kind === 'menu') {
-            const top = []
-            if (node.role === 'member') top.push(button(t('team.promote'), () => go('promote'), 'primary'))
-            top.push(button(t('team.dispatch'), () => go('dispatch'), 'primary'))
-            if (node.role === 'leader' || node.role === 'solo') top.push(button(t('team.spawn'), () => go('spawn')))
-            dialogBody = h(Fragment, null,
-              h('p', { style: { color: C.label2, fontSize: '12px', margin: '0 0 12px' } }, t('team.managePick')),
-              h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } }, top),
-              h('div', { style: { color: C.error, fontSize: '11px', margin: '14px 0 8px' } }, t('team.dangerZone')),
-              button(t('team.stop'), () => go('interrupt'), 'danger'))
-            dialogFooter = [button(t('team.cancel'), close)]
-          } else if (dialog.kind === 'promote') {
-            dialogBody = hint(t('team.promoteHint', { name }))
-            dialogFooter = [
-              button(t('team.confirmPromote'), () => {
-                if (target === null) {
-                  setActionError(t('team.noRoom'))
-                  return
-                }
-                void runTeamAction({ action: 'promote-agent', room: target.roomId, member: target.member })
-              }, 'primary'),
-              button(t('team.cancel'), close),
-            ]
-          } else if (dialog.kind === 'interrupt') {
-            dialogBody = hint(t('team.stopHint', { name }))
-            dialogFooter = [
-              button(t('team.confirmStop'), () => {
-                void runTeamAction({ action: 'interrupt-agent', target: node.id })
-              }, 'danger'),
-              button(t('team.cancel'), close),
-            ]
-          } else if (dialog.kind === 'spawn') {
-            dialogBody = h(Fragment, null,
-              labeled(t('team.fieldName'), h('input', {
-                value: form.label,
-                onChange: (event) => setForm((current) => ({ ...current, label: event.target.value })),
-                style: fieldStyle,
-              })),
-              labeled(t('team.fieldTask'), h('textarea', {
-                value: form.task,
-                rows: 3,
-                onChange: (event) => setForm((current) => ({ ...current, task: event.target.value })),
-                style: { ...fieldStyle, resize: 'vertical' },
-              })))
-            dialogFooter = [
-              button(busy ? t('team.acting') : t('team.submit'), () => {
-                void runTeamAction({
-                  action: 'spawn-agent',
-                  parent: node.id,
-                  label: form.label.trim(),
-                  task: form.task.trim(),
-                })
-              }, 'primary'),
-              button(t('team.cancel'), close),
-            ]
-          } else {
-            dialogBody = labeled(t('team.fieldTaskRequired'), h('textarea', {
-              value: form.task,
-              rows: 4,
-              onChange: (event) => setForm((current) => ({ ...current, task: event.target.value })),
-              style: { ...fieldStyle, resize: 'vertical' },
-            }))
-            dialogFooter = [
-              button(busy ? t('team.acting') : t('team.submit'), () => {
-                if (form.task.trim() === '') {
-                  setActionError(t('team.fieldTaskRequired'))
-                  return
-                }
-                void runTeamAction({ action: 'dispatch-task', target: node.id, text: form.task.trim() })
-              }, 'primary'),
-              button(t('team.cancel'), close),
-            ]
-          }
-
-          const mask = h('div', {
-            'aria-hidden': 'true',
-            onClick: close,
-            style: { background: C.overlay, inset: 0, position: 'fixed', zIndex: 70 },
-          })
-          const surface = h('div', {
-            role: 'dialog',
-            'aria-modal': 'true',
-            'aria-label': t('team.manageTitle', { name }),
-            onClick: (event) => event.stopPropagation(),
-            onPointerDown: (event) => event.stopPropagation(),
-            style: {
-              background: C.layer1,
-              border: `1px solid ${C.border2}`,
-              borderRadius: '12px',
-              boxSizing: 'border-box',
-              color: C.label1,
-              left: '50%',
-              maxHeight: 'min(80vh, 560px)',
-              overflow: 'auto',
-              padding: '16px',
-              position: 'fixed',
-              top: '50%',
-              transform: 'translate(-50%, -50%)',
-              width: 'min(400px, calc(100vw - 48px))',
-              zIndex: 71,
-            },
-          },
-          h('div', { style: { alignItems: 'center', display: 'flex', gap: '8px', marginBottom: '14px' } },
-            h('div', { style: { flex: '1 1 auto', fontSize: '15px', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, t('team.manageTitle', { name })),
-            h('button', {
-              type: 'button',
-              title: t('team.close'),
-              'aria-label': t('team.close'),
-              onClick: (event) => {
-                event.stopPropagation()
-                close()
-              },
-              style: { background: 'transparent', border: `1px solid ${C.border}`, borderRadius: '8px', color: C.label1, cursor: 'pointer', fontSize: '14px', height: '28px', lineHeight: '26px', padding: '0 10px' },
-            }, '×')),
-          dialogBody,
-          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '16px' } }, dialogFooter))
-
-          return h(Overlay, null, mask, surface)
-        })()
         const body = state.rooms.length === 0
           ? h('div', { style: { padding: '10px 10px 12px', color: state.status === 'error' ? C.error : C.label2, fontSize: '11px' } },
             state.status === 'error'
@@ -3593,7 +3690,7 @@ window.__ModuleLoader__.load({
               }, overlayMetaOf(t, state.rooms) || '—')),
             h('div', { style: { flex: '1 1 auto', minHeight: 0, overflowY: 'auto', padding: '4px 4px 6px' }, role: 'tree', 'aria-label': t('team.overlayTitle') }, body))
             : null,
-          manageModal)
+          manage.modal)
       }
     }
 
@@ -3699,6 +3796,12 @@ window.__ModuleLoader__.load({
           })
         }, [])
 
+        // The same management dialog the floating panel uses (0.7.0). Every row
+        // on this page gets its own 「管理」 button, so managing a member no longer
+        // means reopening the floating panel first.
+        const manage = useTeamManage({ t, rooms: state.rooms })
+        manage.reloadRef.current = load
+
         const open = (node) => {
           // The lead row IS the current conversation when this tree is a tab:
           // clicking it navigates nowhere, it just reports "already here".
@@ -3772,6 +3875,7 @@ window.__ModuleLoader__.load({
             h('span', { style: { flex: '1 1 auto' } }),
             h('span', { style: { color: C.label2, fontSize: '11px', whiteSpace: 'nowrap' } }, teamModelOf(t, node)),
             tokens === '' ? null : h('span', { style: { color: C.label2, fontSize: '11px', whiteSpace: 'nowrap' } }, tokens),
+            manageButtonOf(t, () => manage.open(node)),
             h('button', {
               type: 'button',
               title: t('team.fleetTip'),
@@ -3858,7 +3962,8 @@ window.__ModuleLoader__.load({
         openedBy !== null
           ? h('div', { style: { padding: '10px 14px', color: openedBy.method === 'none' ? C.error : C.label2, fontSize: '11px' } },
             `${openedBy.name} · ${t(`team.openedBy.${openedBy.method}`)}`)
-          : null)
+          : null,
+        manage.modal)
       }
     }
 
@@ -4039,6 +4144,70 @@ window.__ModuleLoader__.load({
           }
         }, [draft, sendState.status, state.room, t, load])
 
+        /**
+         * The selected room as a roster for the shared management dialog.
+         *
+         * Built ONLY from what the room-chat payload already carries: the
+         * leader Session id and each registry member's `{ id, sessionId }`.
+         * Nothing is invented — a member without a Session id is not manageable
+         * and renders no 「管理」 button at all (0.7.0).
+         */
+        const roomForManage = state.room === null || typeof state.room !== 'object' ? null : state.room
+        const manageRooms = roomForManage === null
+          ? []
+          : [{
+            roomId: typeof roomForManage.roomId === 'string' ? roomForManage.roomId : '',
+            leader: typeof roomForManage.leader === 'string' && roomForManage.leader !== ''
+              ? {
+                id: roomForManage.leader,
+                role: 'leader',
+                roomId: roomForManage.roomId,
+                name: typeof roomForManage.leaderTitle === 'string' && roomForManage.leaderTitle !== ''
+                  ? roomForManage.leaderTitle
+                  : t('chat.leader'),
+              }
+              : null,
+            members: (Array.isArray(roomForManage.members) ? roomForManage.members : [])
+              .filter((member) => member !== null && typeof member === 'object' && typeof member.sessionId === 'string' && member.sessionId !== '')
+              .map((member) => ({
+                id: member.sessionId,
+                role: 'member',
+                roomId: roomForManage.roomId,
+                memberId: typeof member.id === 'string' ? member.id : '',
+                name: typeof member.id === 'string' && member.id !== '' ? member.id : shortLabel(member.sessionId),
+              })),
+          }]
+
+        // The same shared manage dialog the floating panel and 团队 page use.
+        const manage = useTeamManage({ t, rooms: manageRooms })
+        manage.reloadRef.current = load
+
+        const rosterNodes = manageRooms.length === 0
+          ? []
+          : [
+            ...(manageRooms[0].leader === null ? [] : [{ node: manageRooms[0].leader, tag: t('team.leaderTag') }]),
+            ...manageRooms[0].members.map((node) => ({ node, tag: t('chat.memberTag') })),
+          ]
+        const rosterRow = (node, tag) => h('div', {
+          key: node.id,
+          role: 'listitem',
+          style: { alignItems: 'center', display: 'flex', flex: '1 1 240px', gap: '8px', minWidth: 0, padding: '3px 0' },
+        },
+        h('span', {
+          style: {
+            color: C.label1,
+            fontWeight: tag === t('chat.memberTag') ? 400 : 600,
+            minWidth: 0,
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          },
+        }, rowNameOf(node)),
+        h('span', { style: { color: tag === t('chat.memberTag') ? C.label2 : C.brand, flex: '0 0 auto', fontSize: '10px' } }, tag),
+        h('span', { style: { color: C.label2, flex: '0 0 auto', fontSize: '11px' } }, shortLabel(node.id)),
+        h('span', { style: { flex: '1 1 auto' } }),
+        manageButtonOf(t, () => manage.open(node)))
+
         const hostLabel = state.room === null
           ? ''
           : state.room.host === 'leader'
@@ -4175,6 +4344,17 @@ window.__ModuleLoader__.load({
           }, t('chat.refresh')),
           roomSelect),
         h('div', { style: { padding: '0 16px 8px', color: C.label2, fontSize: '11px' } }, t('chat.subtitle')),
+        rosterNodes.length > 0
+          ? h('div', {
+            role: 'group',
+            'aria-label': t('chat.roster'),
+            style: { borderBottom: `1px solid ${C.border}`, display: 'flex', flexWrap: 'wrap', gap: '4px 16px', padding: '0 16px 8px' },
+          },
+          h('div', { style: { alignItems: 'baseline', color: C.label2, display: 'flex', flex: '1 1 100%', fontSize: '11px', gap: '6px' } },
+            h('span', null, t('chat.roster'))),
+          h('div', { role: 'list', 'aria-label': t('chat.roster'), style: { display: 'flex', flexWrap: 'wrap', gap: '4px 16px', width: '100%' } },
+            rosterNodes.map((entry) => rosterRow(entry.node, entry.tag))))
+          : null,
         state.room !== null
           ? h('div', { style: { padding: '0 16px 8px', color: C.label2, fontSize: '11px' } },
             t('chat.hint', { rounds: String(state.room.rounds ?? 1) }))
@@ -4251,7 +4431,8 @@ window.__ModuleLoader__.load({
           : null,
         sendState.note !== null
           ? h('div', { style: { padding: '8px 16px 10px', color: C.label2, fontSize: '11px' } }, sendState.note)
-          : null)
+          : null,
+        manage.modal)
       }
     }
 

@@ -8,13 +8,17 @@ level. Clicking a member in the floating panel opens that Session and **leaves
 the panel open**, so moving between subagents is one click each — no
 close-then-reopen round trip. The 编队 tab stays dsh-context's.
 
+Since 0.7.0 the same **「管理」** dialog is reachable from the floating panel, the
+**团队** page and the **群聊** page's room roster: one implementation
+(`useTeamManage` + `renderTeamManageModal` in `client.js`), three entry points.
+
 ## What it draws
 
 ```
 xiwei · D:\DSH插件
-● 曦薇主管会话                          deepseek-flash (max)   646.6M · 100%   [编队]
-  ● 插件一·自主更新  dsh-plugin-doctor   deepseek-flash (max)   33k · 3%       [编队]
-    ● 二级代理 …                        deepseek-flash (max)   —              [编队]
+● 曦薇主管会话                          deepseek-flash (max)   646.6M · 100%   [管理][编队]
+  ● 插件一·自主更新  dsh-plugin-doctor   deepseek-flash (max)   33k · 3%       [管理][编队]
+    ● 二级代理 …                        deepseek-flash (max)   —              [管理][编队]
 ```
 
 * **Floating panel (left edge, non-modal)** — 272px wide, anchored to the
@@ -58,9 +62,10 @@ xiwei · D:\DSH插件
 * **每行一个「编队」按钮** (sidebar page) → opens that Session and seeds
   `dsh.conversation.<id> = { view: 'fleet' }` (the same seed dsh-context writes),
   so dsh-context's own fleet tab becomes active. dsh-context is never modified.
-* Read-only: a failing request paints this panel's error line, never the native
-  UI. Empty state and warnings are localized; a broken locale service falls back
-  to the built-in Chinese dictionary.
+* **Read-only** except the 「管理」 dialog: a failing roster request paints this
+  panel's error line, never the native UI. Empty state and warnings are
+  localized; a broken locale service falls back to the built-in Chinese
+  dictionary.
 
 ## Registration: one floating panel, one sidebar page, one row badge
 
@@ -205,7 +210,9 @@ an empty result plus a visible warning — never a thrown error.
 index.js            Host half: /api/fleet-ui/graph (family + roster mode),
                     event folding, edge building, /api/fleet-ui/subagents
 client.js           Client half: 「团队」tab + sidebar page + 群聊 page +
-                    子代理 page + leader-row badge;
+                    子代理 page + leader-row badge; one shared manage dialog
+                    (`useTeamManage` / `renderTeamManageModal`) used by the
+                    floating panel, the 团队 page and the 群聊 page;
                     the legacy fleet drawing is kept but registered nowhere
 lib/graph.js        pure model: rooms → tree, root resolution, edges, truncation
 lib/cockpit.js      pure model: report inbox aggregation, preset normalization
@@ -253,11 +260,18 @@ powershell -ExecutionPolicy Bypass -File .\selftest.ps1
 ```
 
 `node` is not on `PATH` in the desktop deployment; the script falls back to the
-bundled runtime under `%USERPROFILE%\.dsh\dsh-runtimes\`. It runs
-`node --check` on every source and then `test/graph.test.mjs`, which covers room
-normalization, root resolution, family collection, tree order, room folding,
-edge aggregation and truncation, wall-clock formatting, and the Host pipeline
-(`summarizeEvents` → `buildEdges`).
+bundled runtime under `%USERPROFILE%\.dsh\dsh-runtimes\`. It runs `node --check`
+on every source and then every `test/*.test.mjs` **directly** (`node test/x.test.mjs`
+— not `node --test`, whose child-process pipes the Windows sandbox denies).
+`test/client.smoke.test.mjs` is the headless render check: it drives the real
+`client.js` with a fake React and canned Host payloads, including the 0.7.0
+page-level 「管理」 entries on the 团队 page and the 群聊 page's room roster.
+`test/graph.test.mjs` covers room normalization, root resolution, family
+collection, tree order, room folding, edge aggregation and truncation;
+`test/cockpit.test.mjs` covers the report inbox and preset normalization;
+`test/roster.test.mjs` covers the Host roster pipeline (rooms → leader →
+members → subs); `test/subagents.test.mjs` covers the 子代理 page ordering and
+stop/delete enable rules.
 
 ## 房间群聊页（0.5.0）
 
@@ -332,3 +346,30 @@ reload 后在活的主会话里打开「子代理」页：读到 `共 45 个 · 
 可点、活行禁用。截图 `_shots/fleet-ui-subagents-2026-12-12.png`。未真实删除任何用户子代理。
 两个插件的职责不重叠：本插件只做列表与开关，删除逻辑完全复用对方注入式的
 `deleteSession(deps, id)`，不复制它的实现。
+
+## 页面级「管理」入口（0.7.0）
+
+浮框里的「管理」弹层不再只属于浮框：**团队全页每行**、**群聊页的房间成员条**都直接有这个按钮。
+
+- **一份实现，三个入口**：`client.js` 抽出 `useTeamManage`（弹层状态机：菜单 → 升为组长 /
+  派任务 / ＋新代理 / 停止 → 确认 → 成功 / 失败）与 `renderTeamManageModal`（页面级居中弹层）。
+  浮框、`main` 的「曦薇团队」页、「群聊」页都调用同一份；没有第二份复制的弹层逻辑。
+  操作仍走 `POST /api/fleet-ui/action` 的 `promote-agent` / `spawn-agent` / `dispatch-task` /
+  `interrupt-agent`，成功后各自刷新数据：浮框和团队页重读 `scope: 'rooms'`，群聊页重读
+  `/api/fleet-ui/room-chat`。
+- **团队全页**：组长 / 一级成员 / 二级代理每一行都在「编队」旁多一个「管理」按钮；
+  按钮的 `pointerdown` / `click` 都 `stopPropagation`，不会落成行点击把它当「打开会话」。
+- **群聊页**：副标题下新增「房间成员」条，只列**当前选中房间**的组长 + 注册表成员。数据就是
+  `/api/fleet-ui/room-chat` 已有的 `room.leader` / `room.leaderTitle` /
+  `room.members[].{id,sessionId}`，不额外请求、也不伪造：成员没有 `sessionId` 时不渲染该行、
+  不给按钮；页面没有房间数据时整条不出现。成员行**不显示在线状态点**——room-chat 载荷没有状态
+  字段，不拿别处的数据冒充。
+- **文案与确认流程与浮框完全一致**（升为组长 / 停止各要一次确认，派任务 / 加代理是带标签表单，
+  提交中禁用并显示「执行中…」，成功 / 失败留在弹层里）。Esc 由弹层独占
+  （capture + `stopImmediatePropagation`），不会连带关掉浮框。
+- **测试**：`test/client.smoke.test.mjs` 新增 6 条断言——团队页每行 1 个「管理」（共 3 个）、
+  团队页打开同一弹层、群聊条行数与无 `sessionId` 成员的过滤、群聊页打开同一弹层、
+  组长的菜单不含「升为组长」、无房间时不出现成员条与按钮。
+- **未真机验证**：本次只做到代码 + 单测（`node --check` 与全部 5 个测试文件通过）。控制台里
+  真实点击「管理」、真实执行升为组长 / 派任务 / 加代理 / 停止，需要用户在重载插件后点一次确认
+  （上一轮 0.6.3 的真机记录：弹层与升为组长已实测通过；这次新增的两个入口尚未点过）。

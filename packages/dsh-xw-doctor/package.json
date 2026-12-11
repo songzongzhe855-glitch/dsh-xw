@@ -1,6 +1,6 @@
 {
   "name": "dsh-xw-doctor",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Boot-time compatibility check for installed plugins: declared engines and peer requirements against what is installed, reported by the plugin_health tool and a red dot on the Plugins entry.",
   "license": "MIT",
   "author": "xiwei",

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "曦薇团队 (Team panel)",
-    "description": "常驻左侧浮框 + 可钉侧栏面板 + 组长行徽章 + 页面级管理弹层：三层层级树、短名、agent preset 标签、当前会话高亮；不接管编队页。"
+    "description": "常驻左侧浮框 + 可钉侧栏面板 + 组长行徽章 + 页面级管理弹层：三层层级树、短名、agent preset 标签、当前会话高亮；浮框 / 团队页 / 群聊页都能直接管理成员；不接管编队页。"
   },
   "fleetUi": {
     "tab.fleet": "编队",
@@ -169,6 +169,8 @@
     "common.unknown": "未知",
     "chat.panel": "群聊",
     "chat.glyphTip": "房间群聊",
+    "chat.roster": "房间成员",
+    "chat.memberTag": "成员",
     "chat.title": "房间群聊",
     "chat.subtitle": "像微信群一样看整个房间：你发的在右边，代理说的在左边，主持人最后收尾。",
     "chat.meta": "{room} · 主持人 {host} · 最多 {rounds} 轮",
