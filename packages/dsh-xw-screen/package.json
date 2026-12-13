@@ -1,6 +1,6 @@
 {
   "name": "dsh-xw-screen",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "screen_batch: one model-authored Computer-Use plan, executed by the program, with the key screenshots collected and returned together in one tool result.",
   "license": "MIT",
   "author": "xiwei",

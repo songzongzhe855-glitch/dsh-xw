@@ -1190,7 +1190,16 @@ export async function buildRoomsPayload(ctx) {
   }
 
   const roster = rooms.map((room) => {
-    const leader = nodeOf(room.leader ?? '', 'leader', { roomId: room.roomId })
+    // A converted room's leader is a ROOT session with a real title ("[wolf] ★ glm0").
+    // Its copied subagent identity (the old member's catalog label) is history and
+    // must not win over that title.
+    const leaderTitle = typeof room.leader === 'string'
+      ? (sessionTitleOf(ctx, live.get(room.leader)) ?? summaries.get(room.leader)?.title)
+      : undefined
+    const leader = nodeOf(room.leader ?? '', 'leader', {
+      roomId: room.roomId,
+      label: typeof leaderTitle === 'string' && leaderTitle.trim() !== '' ? leaderTitle.trim() : undefined,
+    })
     // The lead row keeps the real Session title, only clipped for the row.
     leader.nameFull = leader.name
     leader.name = clip(leader.name, 18)
@@ -1199,16 +1208,23 @@ export async function buildRoomsPayload(ctx) {
     // re-sorting by name would put 编队界面 before 插件一 at some locales.
     const members = room.members.map((member) => {
       const entry = memberLabels.get(member.sessionId)
+      // A member created or converted by a promotion is an independent root session:
+      // its copied native-subagent identity label is stale, so the registry wins.
+      const forkedLabel = member.forked === true
+        ? (typeof member.name === 'string' && member.name !== '' ? member.name : member.id)
+        : undefined
       const node = nodeOf(member.sessionId, 'member', {
         memberId: member.id,
         route: member.route,
         roomId: room.roomId,
-        label: entry?.label,
+        label: forkedLabel ?? entry?.label,
         fallback: member.id,
       })
       node.memberId = member.id
-      node.nameFull = entry?.label ?? entry?.name ?? member.id
-      node.children = childrenOfMember(member.sessionId, room.roomId)
+      node.nameFull = forkedLabel ?? entry?.label ?? entry?.name ?? member.id
+      // A demoted ex-leader keeps its old subagent children in the log, but they were
+      // replaced by the promoted leader's peer sessions; drawing them duplicates peers.
+      node.children = member.retired === true ? [] : childrenOfMember(member.sessionId, room.roomId)
       return node
     })
     return {
@@ -1654,10 +1670,11 @@ async function handleAction(ctx, request) {
     }
     const body = parsed.body ?? {}
     const action = optionalString(body.action)
-    // User-level team control (promote a leader, add an agent, dispatch, stop).
-    // These run through dsh-agent-org's `agentOrg` service, so the room registry,
-    // the kernel tree and this panel always agree on who is the leader.
-    if (action === 'promote-agent' || action === 'spawn-agent' || action === 'dispatch-task' || action === 'interrupt-agent') {
+    // User-level team control (promote a leader, dismiss a member, add an agent,
+    // dispatch, stop). These run through dsh-agent-org's `agentOrg` service, so the
+    // room registry, the kernel tree and this panel always agree on who is the leader.
+    if (action === 'promote-agent' || action === 'dismiss-agent' || action === 'spawn-agent'
+      || action === 'dispatch-task' || action === 'interrupt-agent') {
       const team = safeGet(ctx, 'agentOrg')
       if (team === undefined) {
         return json(503, { ok: false, error: { code: 'fleet-ui/team-unavailable', message: 'dsh-agent-org 的团队服务没有挂载' } })
@@ -1665,13 +1682,24 @@ async function handleAction(ctx, request) {
       try {
         let result
         if (action === 'promote-agent') {
-          result = await team.promote({ room: optionalString(body.room), member: optionalString(body.member) })
+          result = await team.promote({
+            room: optionalString(body.room),
+            member: optionalString(body.member),
+            keepOld: body.keepOld !== false,
+          })
+        } else if (action === 'dismiss-agent') {
+          result = await team.dismiss({
+            room: optionalString(body.room),
+            target: optionalString(body.target),
+            member: optionalString(body.member),
+          })
         } else if (action === 'spawn-agent') {
           result = await team.spawn({
             parent: optionalString(body.parent),
             label: optionalString(body.label),
             task: optionalString(body.task),
             model: optionalString(body.model),
+            report: body.report === true,
           })
         } else if (action === 'dispatch-task') {
           result = await team.dispatch({ target: optionalString(body.target), text: optionalString(body.text) })
@@ -1822,7 +1850,10 @@ async function buildRoomChat(ctx, roomId) {
       const kind = event.data?.source?.kind
       if (kind !== undefined && kind !== 'user') continue
       const text = contentText(event.data?.message?.content ?? event.data?.content)
-      if (text === '') continue
+      // A room preamble ("[agent-org] You are a FIRST-LEVEL member…") is copied into a
+      // promoted leader's fork, and a dispatch note is copied into any member fork. The
+      // human never typed those, so they must not render as the user's own bubbles.
+      if (text === '' || text.startsWith('[agent-org]')) continue
       messages.push({
         id: `${sessionId}:${String(event.seq ?? order)}`,
         time,

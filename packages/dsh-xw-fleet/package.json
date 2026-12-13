@@ -1,7 +1,7 @@
 {
   "name": "dsh-xw-fleet",
-  "version": "0.3.1",
-  "description": "Floating team panel for a Xiwei room: lead -> first-level agents -> their subagents, one click to open any member session, with each row showing its agent mode; a sidebar page lists the current tree's subagents newest-activity-first and can stop or delete finished ones; the team page and chat page also expose the same per-member manage dialog (promote / spawn / dispatch / stop).",
+  "version": "0.3.2",
+  "description": "Floating team panel for a Xiwei room: lead -> first-level agents -> their subagents, one click to open any member session, with each row showing its agent mode; a sidebar page lists the current tree's subagents newest-activity-first and can stop or delete finished ones; the team page and chat page also expose the same per-member manage dialog (promote / dismiss / spawn as an independent new conversation with a model picker and an opt-in report-back checkbox / dispatch / stop).",
   "license": "MIT",
   "author": "xiwei",
   "type": "module",

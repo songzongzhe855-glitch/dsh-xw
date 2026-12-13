@@ -47,6 +47,27 @@ window.__ModuleLoader__.load({
     const Fragment = React.Fragment
     const { useEffect, useMemo, useRef, useState, useCallback } = React
 
+    /**
+     * The Host's own UI kit. Everything the team surfaces draw — modal, buttons,
+     * switch, tags, status dot, tooltip, empty-state chrome — comes from here, so a
+     * panel looks like the app it lives in instead of a hand-rolled lookalike, and
+     * so focus, keyboard and z-order behave exactly like the shipped surfaces.
+     * Each one is optional: a missing export falls back to a plain element, which
+     * keeps an older Host from blanking a whole page.
+     */
+    let UI = {}
+    try {
+      UI = require('@deepseek-ai/dsh-client-ui-primitives') ?? {}
+    } catch {
+      UI = {}
+    }
+    /** Host component or a `div`/`button` stand-in with the same props forwarded. */
+    function ui(name, fallback) {
+      const found = UI[name]
+      if (typeof found === 'function') return found
+      return fallback ?? 'div'
+    }
+
     /** Overlays must portal to `document.body`: the conversation panel clips overflow. */
     let createPortal = null
     try {
@@ -54,6 +75,37 @@ window.__ModuleLoader__.load({
       if (ReactDOM !== null && typeof ReactDOM.createPortal === 'function') createPortal = ReactDOM.createPortal
     } catch {
       createPortal = null
+    }
+
+    /**
+     * A compact button for the dense chrome inside a panel header or a row. It is the
+     * Host's own Button at its smallest size, so it keeps the app's hover and focus
+     * treatment; without the Host kit it degrades to a plain bordered button.
+     *
+     * `ghost` is deliberate: the Host's `outline` and `primary` variants paint from
+     * tokens this build's theme does not define (measured in the running app — a
+     * `primary` button renders as a grey block), so the visible border and text colour
+     * are set here from the tokens that do resolve.
+     */
+    function OverlayButton(props) {
+      const Button = ui('Button', 'button')
+      const { children, style, ...rest } = props
+      return h(Button, {
+        type: 'button',
+        variant: 'ghost',
+        size: 'sm',
+        ...rest,
+        style: {
+          background: 'transparent',
+          border: '1px solid var(--dsw-alias-border-l1)',
+          color: 'var(--dsw-alias-label-secondary)',
+          fontSize: '11px',
+          lineHeight: '16px',
+          minHeight: '22px',
+          padding: '0 6px',
+          ...style,
+        },
+      }, children)
     }
 
     // --------------------------------------------------------------- theme
@@ -110,8 +162,28 @@ window.__ModuleLoader__.load({
       'team.acting': '执行中…',
       'team.labelField': '代理名字',
       'team.taskField': '任务内容（可留空，让它先报到）',
-      'team.promoteHint': '把 {name} 设成组长？它会接管这个房间，用户之后直接跟它对话；旧组长保留为普通成员。',
+      'team.spawnTitle': '在这个会话下新建子代理',
+      'team.fieldModel': '模型',
+      'team.modelLoading': '正在读取模型…',
+      'team.modelDefault': '使用默认模型',
+      'team.modelError': '模型列表读不到：{message}（会用默认模型创建）',
+      'team.fieldTaskSpawn': '任务（可留空——创建后它先待命，你随时可以补派）',
+      'team.fieldNamePlaceholder': '例如：查资料、写代码',
+      'team.reportLabel': '完成任务后额外用 report 回报一次',
+      'team.reportHint': '不用勾：它每轮的最终回答会自动回到这个会话；勾选只会在此基础上多一条 report。',
+      'team.spawnHint': '它会挂在当前会话之下，成为这个会话的子代理；创建后不会跳走，列表里刷新即可看到。',
+      'team.spawned': '已创建独立会话 {id}，请从左侧会话列表打开它。',
+      'team.spawnedChild': '已创建「{name}」：它现在是这个会话的子代理，回答会自动回到这里。',
+      'team.spawnedFallback': '已创建「{name}」：这一层没有子代理服务，它是一个独立会话，需要单独打开。',
+      'team.openCreated': '打开它',
+      'team.promoteHint': '把 {name} 设成组长？它会接管这个房间，用户之后直接跟它对话；旧组长被撤职为普通组员，'
+        + '不会再收到新组长的任何回复。原生房间的成员会先脱离旧组长的子代理树，变成各自独立的会话。',
       'team.stopHint': '停止 {name} 当前正在跑的回合？不会把它从团队里移除。',
+      'team.dismiss': '移出团队',
+      'team.confirmPromoteFire': '升为组长并开除旧组长',
+      'team.confirmDismiss': '确认移出',
+      'team.dismissHint': '把 {name} 移出房间并归档它的会话？它之后不会再收到房间的任何消息；'
+        + '日志不会删除，可在归档里找回。当前组长不能直接移出，请先换组长。',
       'team.actionDone': '已执行：{message}',
       'team.actionError': '操作失败：{message}',
       'team.manageTitle': '管理 · {name}',
@@ -314,6 +386,10 @@ window.__ModuleLoader__.load({
       'subagent.diagnostic': '目录里有这一行，但日志已经不在了：{reason}',
       'subagent.limit': '内核限制：子代理目录是只追加日志，删磁盘会留下 diagnostic: unavailable 残行；drainDescendants 会连整棵树拆掉并阻塞新准入，所以没有把它做成删除按钮。',
       'subagent.warnings': '{message}',
+      'subagent.searchPlaceholder': '搜索名字、ID 或最后一条消息…',
+      'subagent.onlyRunning': '只看运行中',
+      'subagent.showing': '显示 {shown} / {total}',
+      'subagent.noMatch': '没有匹配的子代理：改一下搜索词，或关掉「只看运行中」。',
     }
 
     const EN = {
@@ -331,8 +407,30 @@ window.__ModuleLoader__.load({
       'team.acting': 'Working…',
       'team.labelField': 'Agent label',
       'team.taskField': 'Task (leave empty to just check in)',
-      'team.promoteHint': 'Make {name} the leader? It takes over this room and the user talks to it; the old leader stays as a member.',
+      'team.spawnTitle': 'New subagent under this conversation',
+      'team.fieldModel': 'Model',
+      'team.modelLoading': 'Loading models…',
+      'team.modelDefault': 'Use the default model',
+      'team.modelError': 'Cannot read the model catalog: {message} (the default model will be used)',
+      'team.fieldTaskSpawn': 'Task (optional — it stands by, and you can send one later)',
+      'team.fieldNamePlaceholder': 'e.g. research, write code',
+      'team.reportLabel': 'Also send one report per finished task',
+      'team.reportHint': 'Leave it off: the final answer of each turn already returns to this conversation. Turning it on only adds one extra report on top.',
+      'team.spawnHint': 'It is created under the current conversation as its subagent. Creating it never navigates away — the list refreshes in place.',
+      'team.spawned': 'Created independent Session {id}; open it from the session list.',
+      'team.spawnedChild': 'Created “{name}”: it is now a subagent of this conversation, and its answers return here.',
+      'team.spawnedFallback': 'Created “{name}”: this layer has no subagent service, so it is an independent conversation you open separately.',
+      'team.openCreated': 'Open it',
+      'team.promoteHint': 'Make {name} the leader? It takes over this room and the user talks to it; the old leader is '
+        + 'demoted to an ordinary member and stops receiving the new leader\'s answers. In a native room every member '
+        + 'is first detached from the old leader\'s subagent tree into its own session.',
       'team.stopHint': 'Stop the current turn of {name}? It stays in the team.',
+      'team.dismiss': 'Remove from room',
+      'team.confirmPromoteFire': 'Make leader and dismiss old leader',
+      'team.confirmDismiss': 'Remove now',
+      'team.dismissHint': 'Remove {name} from the room and archive its session? It will receive nothing from the room '
+        + 'afterwards; the log is kept and can be restored from the archive. The current leader cannot be removed '
+        + 'directly — promote someone else first.',
       'team.actionDone': 'Done: {message}',
       'team.actionError': 'Failed: {message}',
       'team.manageTitle': 'Manage · {name}',
@@ -535,6 +633,10 @@ window.__ModuleLoader__.load({
       'subagent.diagnostic': 'The catalog names this row but its log is gone: {reason}',
       'subagent.limit': 'Kernel limits: the subagent catalog is an append-only log, so deleting the log leaves a `diagnostic: unavailable` row; and drainDescendants tears down the whole tree and blocks new admission, so it is not wired to the delete button.',
       'subagent.warnings': '{message}',
+      'subagent.searchPlaceholder': 'Search name, ID or last message…',
+      'subagent.onlyRunning': 'Running only',
+      'subagent.showing': 'Showing {shown} / {total}',
+      'subagent.noMatch': 'No subagent matches: change the search text or turn off “Running only”.',
     }
 
     /** Translator over this plugin's own dictionaries; registration is best-effort. */
@@ -1426,75 +1528,32 @@ window.__ModuleLoader__.load({
     function EdgeDialog(props) {
       const { edge, byId, t, onClose, onExpandFull, expanding } = props
       const [openItems, setOpenItems] = useState({})
-      useEffect(() => {
-        const onKey = (event) => {
-          if (event.key === 'Escape') onClose()
-        }
-        document.addEventListener('keydown', onKey)
-        return () => document.removeEventListener('keydown', onKey)
-      }, [onClose])
       const from = byId.get(edge.from)
       const to = byId.get(edge.to)
       const items = Array.isArray(edge.items) ? edge.items : []
+      const Modal = ui('Modal')
+      const title = t('edge.title', {
+        from: String(from?.name ?? edge.from).replace(/^\[[^\]]*\]\s*/, ''),
+        to: String(to?.name ?? edge.to).replace(/^\[[^\]]*\]\s*/, ''),
+      })
       return h(
-        Overlay,
-        null,
+        Modal,
+        {
+          open: true,
+          onClose,
+          title,
+          closeLabel: t('edge.close'),
+          contentClassName: 'xiwei-edge-body',
+        },
         h(
           'div',
-          {
-            style: {
-              alignItems: 'center',
-              background: 'rgba(0,0,0,.34)',
-              display: 'flex',
-              inset: 0,
-              justifyContent: 'center',
-              position: 'fixed',
-              zIndex: 2147482000,
-            },
-            onMouseDown: (event) => {
-              if (event.target === event.currentTarget) onClose()
-            },
-          },
-          h(
-            'div',
-            {
-              style: {
-                background: C.overlay,
-                border: `1px solid ${C.border2}`,
-                borderRadius: '10px',
-                boxShadow: '0 18px 48px rgba(0,0,0,.36)',
-                color: C.label1,
-                display: 'flex',
-                flexDirection: 'column',
-                maxHeight: '72vh',
-                maxWidth: '640px',
-                minWidth: '380px',
-                overflow: 'hidden',
-                width: '62vw',
-              },
-              role: 'dialog',
-              'aria-modal': true,
-            },
-            h(
-              'div',
-              { style: { alignItems: 'center', display: 'flex', gap: '8px', padding: '10px 12px 6px' } },
-              h('span', { style: { background: KIND_COLOR[edge.kind] ?? C.idle, borderRadius: '999px', height: '8px', width: '8px' } }),
-              h('span', { style: { flex: 1, fontSize: '13px', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-                t('edge.title', {
-                  from: String(from?.name ?? edge.from).replace(/^\[[^\]]*\]\s*/, ''),
-                  to: String(to?.name ?? edge.to).replace(/^\[[^\]]*\]\s*/, ''),
-                })),
-              h('button', { type: 'button', onClick: onClose, style: Object.assign({}, BUTTON, { padding: '0 6px' }), title: t('edge.close') }, '×'),
-            ),
-            h(
-              'div',
-              { style: { color: C.label2, display: 'flex', gap: '10px', fontSize: '10px', padding: '0 12px 8px' } },
-              h('span', null, t('edge.meta', { kind: t(`kind.${edge.kind}`), count: edge.count, time: formatClock(edge.lastAt) })),
-              edge.truncated === true ? h('span', { style: { color: C.warn } }, t('state.truncated')) : null,
-            ),
-            h(
-              'div',
-              { style: { borderTop: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: '6px', overflowY: 'auto', padding: '8px 12px' } },
+          { style: { color: C.label2, display: 'flex', gap: '10px', fontSize: '11px', padding: '0 0 8px' } },
+          h('span', null, t('edge.meta', { kind: t(`kind.${edge.kind}`), count: edge.count, time: formatClock(edge.lastAt) })),
+          edge.truncated === true ? h('span', { style: { color: C.warn } }, t('state.truncated')) : null,
+        ),
+        h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '52vh', overflowY: 'auto' } },
               items.length === 0
                 ? h('div', { style: { color: C.label2, fontSize: '11px', padding: '10px 0' } }, t('edge.empty'))
                 : items.map((item, index) => {
@@ -1546,19 +1605,17 @@ window.__ModuleLoader__.load({
                     }, String(item.text ?? '')),
                   )
                 }),
-            ),
-            h(
-              'div',
-              { style: { alignItems: 'center', borderTop: `1px solid ${C.border}`, display: 'flex', gap: '8px', padding: '8px 12px' } },
-              h('span', { style: { color: C.label2, flex: 1, fontSize: '10px' } }, `${edge.id}`),
-              h(
-                'button',
-                { type: 'button', disabled: expanding, onClick: onExpandFull, style: Object.assign({}, BUTTON, { opacity: expanding ? 0.6 : 1 }) },
-                expanding ? t('edge.loadingFull') : t('edge.loadFull'),
-              ),
-              h('button', { type: 'button', onClick: onClose, style: BUTTON }, t('edge.close')),
-            ),
+        ),
+        h(
+          'div',
+          { style: { alignItems: 'center', display: 'flex', gap: '8px', paddingTop: '10px' } },
+          h('span', { style: { color: C.label2, flex: 1, fontSize: '10px' } }, `${edge.id}`),
+          h(
+            OverlayButton,
+            { disabled: expanding, onClick: onExpandFull, style: { opacity: expanding ? 0.6 : 1 } },
+            expanding ? t('edge.loadingFull') : t('edge.loadFull'),
           ),
+          h(OverlayButton, { onClick: onClose }, t('edge.close')),
         ),
       )
     }
@@ -1619,96 +1676,52 @@ window.__ModuleLoader__.load({
       )
     }
 
-    /** The report inbox as a portalled drawer: read-only, refreshable, closable. */
+    /** The report inbox as a Host modal: read-only, refreshable, closable. */
     function ReportsDrawer(props) {
       const { t, state, onClose, onRefresh } = props
       const [expanded, setExpanded] = useState({})
-      useEffect(() => {
-        const onKey = (event) => {
-          if (event.key === 'Escape') onClose()
-        }
-        document.addEventListener('keydown', onKey)
-        return () => document.removeEventListener('keydown', onKey)
-      }, [onClose])
       const data = state?.data ?? null
       const reports = Array.isArray(data?.reports) ? data.reports : []
       const warnings = Array.isArray(data?.warnings) ? data.warnings.filter((item) => typeof item === 'string' && item !== '') : []
       const error = state?.error ?? null
       const loading = state?.status === 'loading'
+      const Modal = ui('Modal')
       return h(
-        Overlay,
-        null,
+        Modal,
+        {
+          open: true,
+          onClose,
+          title: t('reports.title'),
+          description: t('reports.count', { count: data?.total ?? reports.length }),
+          closeLabel: t('reports.close'),
+          contentClassName: 'xiwei-reports-body',
+          footer: h(
+            'div',
+            { style: { alignItems: 'center', display: 'flex', gap: '8px' } },
+            h('span', { style: { color: C.label2, flex: 1, fontSize: '11px' } }, data?.generatedAt === undefined ? '' : t('header.updated', { time: formatClock(data.generatedAt) })),
+            h(OverlayButton, { onClick: onRefresh }, loading ? t('reports.loading') : t('reports.refresh')),
+            h(OverlayButton, { onClick: onClose }, t('reports.close')),
+          ),
+        },
+        error === null
+          ? null
+          : h('div', { style: { color: C.error, fontSize: '11px', lineHeight: '17px', padding: '0 0 6px' } }, t('reports.error', { message: error })),
+        warnings.length === 0
+          ? null
+          : h('div', { style: { color: C.warn, fontSize: '10px', lineHeight: '15px', padding: '0 0 6px' } },
+            t('state.warnings', { message: warnings.slice(0, 2).join('；') })),
         h(
           'div',
-          {
-            style: {
-              alignItems: 'center',
-              background: 'rgba(0,0,0,.34)',
-              display: 'flex',
-              inset: 0,
-              justifyContent: 'center',
-              position: 'fixed',
-              zIndex: 2147482100,
-            },
-            onMouseDown: (event) => {
-              if (event.target === event.currentTarget) onClose()
-            },
-          },
-          h(
-            'div',
-            {
-              style: {
-                background: C.overlay,
-                border: `1px solid ${C.border2}`,
-                borderRadius: '10px',
-                boxShadow: '0 18px 48px rgba(0,0,0,.36)',
-                color: C.label1,
-                display: 'flex',
-                flexDirection: 'column',
-                maxHeight: '76vh',
-                maxWidth: '92vw',
-                overflow: 'hidden',
-                width: '480px',
-              },
-              role: 'dialog',
-              'aria-modal': true,
-            },
-            h(
-              'div',
-              { style: { alignItems: 'center', display: 'flex', gap: '8px', padding: '10px 12px 6px' } },
-              h('span', { style: { fontSize: '13px', fontWeight: 600 } }, t('reports.title')),
-              h('span', { style: { color: C.label2, fontSize: '11px' } }, t('reports.count', { count: data?.total ?? reports.length })),
-              h('span', { style: { flex: 1 } }),
-              h('button', { type: 'button', onClick: onRefresh, style: BUTTON }, loading ? t('reports.loading') : t('reports.refresh')),
-              h('button', { type: 'button', onClick: onClose, style: Object.assign({}, BUTTON, { padding: '0 6px' }) }, '×'),
-            ),
-            error === null
-              ? null
-              : h('div', { style: { color: C.error, fontSize: '11px', lineHeight: '17px', padding: '0 12px 6px' } }, t('reports.error', { message: error })),
-            warnings.length === 0
-              ? null
-              : h('div', { style: { color: C.warn, fontSize: '10px', lineHeight: '15px', padding: '0 12px 6px' } },
-                t('state.warnings', { message: warnings.slice(0, 2).join('；') })),
-            h(
-              'div',
-              { style: { borderTop: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: '6px', overflowY: 'auto', padding: '8px 12px' } },
-              reports.length === 0
-                ? h('div', { style: { color: C.label2, fontSize: '11px', padding: '14px 0', textAlign: 'center' } }, t('reports.empty'))
-                : reports.map((entry) => h(ReportRow, {
-                  entry,
-                  expanded: expanded[entry.key] === true,
-                  key: entry.key,
-                  onToggle: () => setExpanded((current) => Object.assign({}, current, { [entry.key]: current[entry.key] !== true })),
-                  t,
-                })),
-            ),
-            h(
-              'div',
-              { style: { alignItems: 'center', borderTop: `1px solid ${C.border}`, display: 'flex', gap: '8px', padding: '8px 12px' } },
-              h('span', { style: { color: C.label2, flex: 1, fontSize: '10px' } }, data?.generatedAt === undefined ? '' : t('header.updated', { time: formatClock(data.generatedAt) })),
-              h('button', { type: 'button', onClick: onClose, style: BUTTON }, t('reports.close')),
-            ),
-          ),
+          { style: { display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '52vh', overflowY: 'auto' } },
+          reports.length === 0
+            ? h('div', { style: { color: C.label2, fontSize: '11px', padding: '14px 0', textAlign: 'center' } }, t('reports.empty'))
+            : reports.map((entry) => h(ReportRow, {
+              entry,
+              expanded: expanded[entry.key] === true,
+              key: entry.key,
+              onToggle: () => setExpanded((current) => Object.assign({}, current, { [entry.key]: current[entry.key] !== true })),
+              t,
+            })),
         ),
       )
     }
@@ -2482,6 +2495,93 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * The Host model catalog used by the 新建代理 dialog: one fetch per page life,
+     * shared by every surface that can spawn. It is Host-generation data, so a
+     * failed load is reported inside the dialog and creation falls back to the
+     * default model instead of blocking.
+     */
+    let modelCatalogCache = null
+    let modelCatalogInflight = null
+
+    /** Load the provider-grouped model catalog once. */
+    function loadModelCatalog(ctx) {
+      if (modelCatalogCache !== null) return Promise.resolve(modelCatalogCache)
+      if (modelCatalogInflight !== null) return modelCatalogInflight
+      const remote = serviceOf(ctx, 'remote')
+      const session = remote === null || remote === undefined ? undefined : remote.session
+      if (session === undefined || typeof session.modelCatalog !== 'function') {
+        return Promise.reject(new Error('model catalog service unavailable'))
+      }
+      modelCatalogInflight = session.modelCatalog().then((response) => {
+        if (response === null || response === undefined || response.ok !== true) {
+          throw new Error(response?.error?.message ?? `modelCatalog ${String(response?.error?.code ?? 'failed')}`)
+        }
+        modelCatalogCache = response.value
+        return response.value
+      }).finally(() => {
+        modelCatalogInflight = null
+      })
+      return modelCatalogInflight
+    }
+
+    /** Provider groups trimmed down to what a `<select>` needs. */
+    function modelGroupsOf(catalog) {
+      const groups = catalog !== null && catalog !== undefined && Array.isArray(catalog.groups) ? catalog.groups : []
+      return groups
+        .filter((group) => group !== null && typeof group === 'object' && Array.isArray(group.models) && group.models.length > 0)
+        .map((group) => ({
+          id: String(group.id),
+          name: typeof group.name === 'string' && group.name !== '' ? group.name : String(group.id),
+          models: group.models
+            .filter((model) => model !== null && typeof model === 'object' && typeof model.id === 'string')
+            .map((model) => ({ id: model.id, name: typeof model.name === 'string' && model.name !== '' ? model.name : model.id })),
+        }))
+    }
+
+    /** "provider/model" for the catalog's default selection, or ''. */
+    function defaultModelOf(catalog) {
+      const selection = catalog !== null && catalog !== undefined ? catalog.default : null
+      if (selection === null || selection === undefined) return ''
+      if (typeof selection.provider !== 'string' || typeof selection.model !== 'string') return ''
+      return `${selection.provider}/${selection.model}`
+    }
+
+    /** The catalog default when it is selectable, else the first advertised route. */
+    function preferredModelOf(catalog) {
+      const groups = modelGroupsOf(catalog)
+      if (groups.length === 0) return ''
+      const wanted = defaultModelOf(catalog)
+      if (wanted !== '' && groups.some((group) => group.models.some((model) => `${group.id}/${model.id}` === wanted))) {
+        return wanted
+      }
+      return `${groups[0].id}/${groups[0].models[0].id}`
+    }
+
+    /**
+     * Open a Session the Host has just created, the way a fork does: wait until the
+     * roster snapshot carries its id (the create event and the HTTP answer race),
+     * then hand it to uiWorkspace.
+     * @returns whether a navigation happened.
+     */
+    async function openCreatedSession(ctx, sessionId) {
+      const workspace = serviceOf(ctx, 'uiWorkspace')
+      if (workspace === null || workspace === undefined || typeof workspace.openSession !== 'function') return false
+      const sessions = serviceOf(ctx, 'sessions')
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        let byId
+        try {
+          byId = sessions?.list?.getSnapshot?.()?.byId
+        } catch {
+          byId = undefined
+        }
+        if (byId === undefined || (byId !== null && byId[sessionId] !== undefined)) break
+        await new Promise((resolve) => { setTimeout(resolve, 100) })
+      }
+      workspace.openSession(sessionId)
+      return true
+    }
+
+    /**
      * The localStorage key dsh-context uses to seed a Session's conversation
      * view. Writing it is the only supported way to make the fleet tab active
      * without touching dsh-context's own code.
@@ -3040,8 +3140,7 @@ window.__ModuleLoader__.load({
      * @returns the button element.
      */
     function manageButtonOf(t, onOpen) {
-      return h('button', {
-        type: 'button',
+      return h(OverlayButton, {
         title: t('team.manage'),
         'aria-label': t('team.manage'),
         onPointerDown: (event) => {
@@ -3056,18 +3155,7 @@ window.__ModuleLoader__.load({
           event.stopPropagation()
           onOpen()
         },
-        style: {
-          background: 'transparent',
-          border: `1px solid ${C.border}`,
-          borderRadius: '6px',
-          color: C.label2,
-          cursor: 'pointer',
-          flex: '0 0 auto',
-          fontSize: '11px',
-          lineHeight: '1.4',
-          minHeight: '24px',
-          padding: '2px 8px',
-        },
+        style: { border: `1px solid ${C.border}`, flex: '0 0 auto' },
       }, t('team.manage'))
     }
 
@@ -3089,35 +3177,50 @@ window.__ModuleLoader__.load({
       const close = view.close
       const go = view.go
       const run = view.run
+      const openCreated = view.openCreated
       const busy = view.busy === true
       const form = view.form
       const setForm = view.setForm
       const actionError = view.actionError
       const actionOk = view.actionOk
+      const catalog = view.catalog ?? null
+      const catalogError = view.catalogError ?? null
+      const catalogLoading = view.catalogLoading === true
+      const dialogTitle = dialog.kind === 'spawn' ? t('team.spawnTitle') : t('team.manageTitle', { name })
       const disabled = busy
-      const button = (label, onClick, tone = 'default') => h('button', {
+      /**
+       * One dialog button, drawn by the Host's own Button so it keeps the app's
+       * metrics, hover and focus treatment.
+       *
+       * The colours are set here rather than left to `variant`: the Host's `primary`
+       * variant paints itself from `--dsw-alias-button-primary-fill` and
+       * `--dsw-alias-label-primary-foreground`, and neither token is defined by the
+       * theme this build ships — measured in the running app, a `variant="primary"`
+       * button renders as a grey block with inherited text. The theme tokens in `C`
+       * are the ones that actually resolve, so they are what this uses.
+       * `block` stretches a button to the column width for the stacked action list;
+       * the footer row leaves it off.
+       */
+      const Button = ui('Button', 'button')
+      const Input = ui('Input', 'input')
+      const Checkbox = ui('Checkbox', 'input')
+      const button = (label, onClick, tone = 'default', block = false) => h(Button, {
         type: 'button',
+        variant: 'ghost',
         disabled,
         onClick: (event) => {
           event.stopPropagation()
           if (!disabled) onClick()
         },
         style: {
-          alignItems: 'center',
-          background: 'transparent',
-          border: `1px solid ${tone === 'danger' ? C.error : tone === 'primary' ? C.brand : C.border}`,
-          borderRadius: '8px',
-          color: tone === 'danger' ? C.error : tone === 'primary' ? C.brand : C.label1,
-          cursor: disabled ? 'default' : 'pointer',
-          display: 'flex',
-          fontSize: '13px',
-          fontWeight: tone === 'primary' ? 600 : 400,
-          justifyContent: 'flex-start',
-          minHeight: '36px',
-          opacity: disabled ? 0.55 : 1,
-          padding: '0 14px',
-          textAlign: 'left',
-          width: '100%',
+          // `outline` reads as "an available action", `danger` as "this destroys
+          // something"; both keep the label legible on the dialog surface.
+          ...tone === 'primary'
+            ? { background: C.layer2, border: `1px solid ${C.brand}`, color: C.label1, fontWeight: 600 }
+            : tone === 'danger'
+              ? { background: 'transparent', border: `1px solid ${C.error}`, color: C.error }
+              : { background: 'transparent', border: `1px solid ${C.border}`, color: C.label1 },
+          ...block ? { justifyContent: 'flex-start', width: '100%' } : {},
         },
       }, label)
       const fieldStyle = {
@@ -3140,36 +3243,75 @@ window.__ModuleLoader__.load({
       let dialogBody
       let dialogFooter
       if (actionOk !== null) {
+        // Success is a sentence, never a JSON dump. A freshly created child gets the
+        // one thing the user actually needs to know next: it now hangs under this
+        // conversation, and opening it is their choice.
+        const isSpawn = typeof actionOk === 'object' && actionOk !== null && actionOk.kind === 'spawned'
+        const message = isSpawn
+          ? (actionOk.native === true ? t('team.spawnedChild', { name: actionOk.label }) : t('team.spawnedFallback', { name: actionOk.label }))
+          : (typeof actionOk === 'object' && actionOk !== null ? actionOk.text : String(actionOk))
         dialogBody = h(Fragment, null,
           h('div', { style: { color: C.success, fontSize: '12px', fontWeight: 600, marginBottom: '8px' } }, t('team.okTitle')),
-          h('div', { style: { color: C.label1, fontSize: '13px', lineHeight: '1.6', wordBreak: 'break-word' } }, t('team.actionDone', { message: actionOk })))
-        dialogFooter = [button(t('team.done'), close, 'primary')]
+          h('div', { style: { color: C.label1, fontSize: '13px', lineHeight: '1.6', wordBreak: 'break-word' } }, message))
+        dialogFooter = isSpawn && typeof actionOk.id === 'string' && actionOk.id !== ''
+          ? [
+            button(t('team.openCreated'), () => {
+              const id = actionOk.id
+              close()
+              if (typeof openCreated === 'function') void openCreated(id)
+            }, 'primary'),
+            button(t('team.done'), close),
+          ]
+          : [button(t('team.done'), close, 'primary')]
       } else if (actionError !== null) {
         dialogBody = h(Fragment, null,
           h('div', { style: { color: C.error, fontSize: '12px', fontWeight: 600, marginBottom: '8px' } }, t('team.errTitle')),
           h('div', { style: { color: C.label1, fontSize: '13px', lineHeight: '1.6', wordBreak: 'break-word' } }, t('team.actionError', { message: actionError })))
         dialogFooter = [button(t('team.retry'), () => go(dialog.kind), 'primary'), button(t('team.cancel'), close)]
       } else if (dialog.kind === 'menu') {
+        // The action list: one column of full-width buttons, each opening its own
+        // step. `block` is what keeps them aligned in this list; the footer row
+        // below uses the same Button without it.
         const top = []
-        if (node.role === 'member') top.push(button(t('team.promote'), () => go('promote'), 'primary'))
-        top.push(button(t('team.dispatch'), () => go('dispatch'), 'primary'))
-        if (node.role === 'leader' || node.role === 'solo') top.push(button(t('team.spawn'), () => go('spawn')))
+        if (node.role === 'member') top.push(button(t('team.promote'), () => go('promote'), 'primary', true))
+        top.push(button(t('team.dispatch'), () => go('dispatch'), 'primary', true))
+        if (node.role === 'leader' || node.role === 'solo') top.push(button(t('team.spawn'), () => go('spawn'), 'default', true))
+        const dangers = [button(t('team.stop'), () => go('interrupt'), 'danger', true)]
+        // A member can be cut off the team entirely; the leader cannot (promote first),
+        // so dismissal lives on member rows only.
+        if (node.role === 'member') dangers.push(button(t('team.dismiss'), () => go('dismiss'), 'danger', true))
         dialogBody = h(Fragment, null,
           h('p', { style: { color: C.label2, fontSize: '12px', margin: '0 0 12px' } }, t('team.managePick')),
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } }, top),
           h('div', { style: { color: C.error, fontSize: '11px', margin: '14px 0 8px' } }, t('team.dangerZone')),
-          button(t('team.stop'), () => go('interrupt'), 'danger'))
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } }, dangers))
         dialogFooter = [button(t('team.cancel'), close)]
       } else if (dialog.kind === 'promote') {
         dialogBody = hint(t('team.promoteHint', { name }))
+        const fire = () => {
+          if (target === null) {
+            setActionError(t('team.noRoom'))
+            return
+          }
+          void run({ action: 'promote-agent', room: target.roomId, member: target.member, keepOld: false })
+        }
         dialogFooter = [
           button(t('team.confirmPromote'), () => {
             if (target === null) {
               setActionError(t('team.noRoom'))
               return
             }
-            void run({ action: 'promote-agent', room: target.roomId, member: target.member })
+            void run({ action: 'promote-agent', room: target.roomId, member: target.member, keepOld: true })
           }, 'primary'),
+          button(t('team.confirmPromoteFire'), fire, 'danger'),
+          button(t('team.cancel'), close),
+        ]
+      } else if (dialog.kind === 'dismiss') {
+        dialogBody = hint(t('team.dismissHint', { name }))
+        dialogFooter = [
+          button(t('team.confirmDismiss'), () => {
+            void run({ action: 'dismiss-agent', target: node.id, room: target?.roomId, member: target?.member })
+          }, 'danger'),
           button(t('team.cancel'), close),
         ]
       } else if (dialog.kind === 'interrupt') {
@@ -3181,18 +3323,41 @@ window.__ModuleLoader__.load({
           button(t('team.cancel'), close),
         ]
       } else if (dialog.kind === 'spawn') {
+        const groups = modelGroupsOf(catalog)
+        const modelSelect = catalogLoading && groups.length === 0
+          ? h('div', { style: { color: C.label2, fontSize: '12px', padding: '8px 0' } }, t('team.modelLoading'))
+          : h('select', {
+            value: form.model,
+            onChange: (event) => setForm((current) => ({ ...current, model: event.target.value })),
+            style: fieldStyle,
+          },
+          h('option', { value: '' }, t('team.modelDefault')),
+          ...groups.map((group) => h('optgroup', { key: group.id, label: group.name },
+            ...group.models.map((model) => h('option', { key: `${group.id}/${model.id}`, value: `${group.id}/${model.id}` }, model.name)))))
         dialogBody = h(Fragment, null,
-          labeled(t('team.fieldName'), h('input', {
+          labeled(t('team.fieldName'), h(Input, {
             value: form.label,
+            placeholder: t('team.fieldNamePlaceholder'),
             onChange: (event) => setForm((current) => ({ ...current, label: event.target.value })),
             style: fieldStyle,
           })),
-          labeled(t('team.fieldTask'), h('textarea', {
+          labeled(t('team.fieldModel'), modelSelect),
+          catalogError === null
+            ? null
+            : h('div', { style: { color: C.error, fontSize: '11px', margin: '-6px 0 10px' } }, t('team.modelError', { message: catalogError })),
+          labeled(t('team.fieldTaskSpawn'), h('textarea', {
             value: form.task,
             rows: 3,
             onChange: (event) => setForm((current) => ({ ...current, task: event.target.value })),
             style: { ...fieldStyle, resize: 'vertical' },
-          })))
+          })),
+          h(Checkbox, {
+            checked: form.report === true,
+            onChange: (checked) => setForm((current) => ({ ...current, report: checked })),
+            label: t('team.reportLabel'),
+          }),
+          h('div', { style: { color: C.label2, fontSize: '11px', lineHeight: '1.5', margin: '6px 0 10px' } }, t('team.reportHint')),
+          hint(t('team.spawnHint')))
         dialogFooter = [
           button(busy ? t('team.acting') : t('team.submit'), () => {
             void run({
@@ -3200,6 +3365,8 @@ window.__ModuleLoader__.load({
               parent: node.id,
               label: form.label.trim(),
               task: form.task.trim(),
+              model: form.model,
+              report: form.report === true,
             })
           }, 'primary'),
           button(t('team.cancel'), close),
@@ -3223,50 +3390,19 @@ window.__ModuleLoader__.load({
         ]
       }
 
-      const mask = h('div', {
-        'aria-hidden': 'true',
-        onClick: close,
-        style: { background: C.overlay, inset: 0, position: 'fixed', zIndex: 70 },
-      })
-      const surface = h('div', {
-        role: 'dialog',
-        'aria-modal': 'true',
-        'aria-label': t('team.manageTitle', { name }),
-        onClick: (event) => event.stopPropagation(),
-        onPointerDown: (event) => event.stopPropagation(),
-        style: {
-          background: C.layer1,
-          border: `1px solid ${C.border2}`,
-          borderRadius: '12px',
-          boxSizing: 'border-box',
-          color: C.label1,
-          left: '50%',
-          maxHeight: 'min(80vh, 560px)',
-          overflow: 'auto',
-          padding: '16px',
-          position: 'fixed',
-          top: '50%',
-          transform: 'translate(-50%, -50%)',
-          width: 'min(400px, calc(100vw - 48px))',
-          zIndex: 71,
-        },
-      },
-      h('div', { style: { alignItems: 'center', display: 'flex', gap: '8px', marginBottom: '14px' } },
-        h('div', { style: { flex: '1 1 auto', fontSize: '15px', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, t('team.manageTitle', { name })),
-        h('button', {
-          type: 'button',
-          title: t('team.close'),
-          'aria-label': t('team.close'),
-          onClick: (event) => {
-            event.stopPropagation()
-            close()
-          },
-          style: { background: 'transparent', border: `1px solid ${C.border}`, borderRadius: '8px', color: C.label1, cursor: 'pointer', fontSize: '14px', height: '28px', lineHeight: '26px', padding: '0 10px' },
-        }, '×')),
-      dialogBody,
-      h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '16px' } }, dialogFooter))
-
-      return h(Overlay, null, mask, surface)
+      // The Host's Modal owns the mask, the focus trap, Escape and the z-order, so
+      // this dialog can never again dim the whole window with a hand-rolled overlay.
+      // `footer` is a row of Host buttons, the same shape every shipped dialog uses.
+      const Modal = ui('Modal')
+      return h(Modal, {
+        open: true,
+        onClose: close,
+        title: dialogTitle,
+        closeLabel: t('team.close'),
+        className: 'xiwei-manage-modal',
+        contentClassName: 'xiwei-manage-body',
+        footer: h('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end' } }, dialogFooter),
+      }, dialogBody)
     }
 
     /**
@@ -3285,30 +3421,50 @@ window.__ModuleLoader__.load({
      */
     function useTeamManage(options) {
       const t = options.t
+      const emptyForm = () => ({ label: '', task: '', model: '', report: false })
       const [dialog, setDialog] = useState(null)
-      const [form, setForm] = useState({ label: '', task: '' })
+      const [form, setForm] = useState(emptyForm)
       const [busy, setBusy] = useState(false)
       const [actionError, setActionError] = useState(null)
       const [actionOk, setActionOk] = useState(null)
+      const [catalog, setCatalog] = useState(null)
+      const [catalogError, setCatalogError] = useState(null)
+      const [catalogLoading, setCatalogLoading] = useState(false)
       /** The caller's roster loader; assigned after this hook returns. */
       const reloadRef = useRef(null)
 
       const close = () => {
         setDialog(null)
-        setForm({ label: '', task: '' })
+        setForm(emptyForm())
         setActionError(null)
         setActionOk(null)
       }
       const open = (node) => {
         setActionError(null)
         setActionOk(null)
-        setForm({ label: '', task: '' })
+        setForm(emptyForm())
+        setCatalogError(null)
         setDialog({ kind: 'menu', node })
       }
       const go = (kind) => {
         setActionError(null)
         setActionOk(null)
         setDialog({ kind, node: dialog?.node })
+        if (kind === 'spawn') {
+          // The model list is Host data, and the form must offer it before the user
+          // can press 创建. A failure leaves the model empty (= Host default) and
+          // is reported as a line in the dialog, never as a blocked form.
+          setCatalogError(null)
+          setCatalogLoading(catalog === null)
+          void loadModelCatalog(options.ctx).then((value) => {
+            setCatalog(value)
+            setForm((current) => current.model !== '' ? current : { ...current, model: preferredModelOf(value) })
+          }).catch((error) => {
+            setCatalogError(messageOf(error))
+          }).finally(() => {
+            setCatalogLoading(false)
+          })
+        }
       }
 
       /**
@@ -3339,12 +3495,33 @@ window.__ModuleLoader__.load({
           // refreshed underneath, and the user closes it when they have read
           // the outcome (never a silent close on top of a slow action).
           const result = answer?.result
-          let summary = 'OK'
+          // A newly created agent is a CHILD of the session the dialog was opened
+          // from, so creating it must not throw the user out of the page they are
+          // looking at. The roster refreshes in place and the success line offers
+          // the one optional jump; nothing navigates on its own.
+          if (payload?.action === 'spawn-agent' && result !== null && typeof result === 'object') {
+            const createdId = typeof result.sessionId === 'string' ? result.sessionId : ''
+            const native = result.native === true
+            const reload = reloadRef.current
+            if (typeof reload === 'function') await reload()
+            setActionOk({
+              kind: 'spawned',
+              label: typeof result.label === 'string' ? result.label : '',
+              native,
+              id: createdId,
+            })
+            return
+          }
+          // Say what happened in words. The Host answers with a structured result;
+          // only a result that carries no readable `message` falls back to its JSON.
+          let summary = ''
           if (typeof result === 'string' && result !== '') summary = result
           else if (result !== null && typeof result === 'object') {
-            summary = typeof result.message === 'string' && result.message !== '' ? result.message : JSON.stringify(result)
+            summary = typeof result.message === 'string' && result.message !== ''
+              ? result.message
+              : JSON.stringify(result)
           }
-          setActionOk(String(summary).slice(0, 240))
+          setActionOk({ kind: 'text', text: String(summary === '' ? 'OK' : summary).slice(0, 240) })
           const reload = reloadRef.current
           if (typeof reload === 'function') await reload()
         } catch (error) {
@@ -3364,7 +3541,7 @@ window.__ModuleLoader__.load({
           event.stopPropagation()
           if (typeof event.preventDefault === 'function') event.preventDefault()
           setDialog(null)
-          setForm({ label: '', task: '' })
+          setForm(emptyForm())
           setActionError(null)
           setActionOk(null)
         }
@@ -3380,6 +3557,9 @@ window.__ModuleLoader__.load({
         run,
         reloadRef,
         busy,
+        catalog,
+        catalogError,
+        catalogLoading,
         modal: renderTeamManageModal({
           t,
           rooms: options.rooms,
@@ -3389,9 +3569,13 @@ window.__ModuleLoader__.load({
           busy,
           actionError,
           actionOk,
+          catalog,
+          catalogError,
+          catalogLoading,
           close,
           go,
           run,
+          openCreated: (id) => openCreatedSession(options.ctx, id),
         }),
       }
     }
@@ -3413,7 +3597,7 @@ window.__ModuleLoader__.load({
         const [state, setState] = useState({ status: 'loading', rooms: [], error: null })
         // The manage dialog is shared with the 团队 and 群聊 pages: one state
         // machine and one modal, three entry points (0.7.0).
-        const manage = useTeamManage({ t, rooms: state.rooms })
+        const manage = useTeamManage({ t, rooms: state.rooms, ctx })
         const aliveRef = useRef(true)
         const abortRef = useRef(null)
         const open = isTeamOverlayOpen()
@@ -3547,6 +3731,11 @@ window.__ModuleLoader__.load({
           return () => window.removeEventListener('keydown', onKeyDown, true)
         }, [open, manage.dialog])
 
+        // The row's name is the one thing the user reads, so it owns the width. The
+        // manage button used to sit permanently between the name and the right edge
+        // and squeezed every name to ~30px ("多…", "插件…"); it now appears only for
+        // the row under the pointer, and the name always keeps its room.
+        const [hoverId, setHoverId] = useState('')
         const renderNode = (node, depth) => {
           if (node === null || typeof node !== 'object') return null
           const children = Array.isArray(node.children) ? node.children : []
@@ -3555,12 +3744,15 @@ window.__ModuleLoader__.load({
           const tokens = teamTokensOf(t, node)
           const isCurrent = currentId !== '' && node.id === currentId
           const isLeader = node.role === 'leader'
+          const hovered = hoverId === node.id
           return h('div', { key: node.id },
             h('div', {
               role: 'treeitem',
               'aria-expanded': children.length > 0 ? isOpen : undefined,
               'aria-current': isCurrent ? 'true' : undefined,
               title: node.nameFull !== undefined ? `${node.nameFull} · ${t('team.openTip')}` : t('team.openTip'),
+              onPointerEnter: () => setHoverId(node.id),
+              onPointerLeave: () => setHoverId((current) => current === node.id ? '' : current),
               onClick: () => {
                 overlayStore.activeId = node.id
                 openSessionNode(ctx, node)
@@ -3598,9 +3790,9 @@ window.__ModuleLoader__.load({
               : null,
             h('span', { style: { color: C.label1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', flex: '0 1 auto' } }, rowNameOf(node)),
             presetTagOf(t, node),
-            manageButtonOf(t, () => manage.open(node)),
+            hovered ? manageButtonOf(t, () => manage.open(node)) : null,
             h('span', { style: { flex: '1 1 auto' } }),
-            tokens === '' ? null : h('span', { style: { color: C.label2, fontSize: '10px', flex: '0 0 auto' } }, tokens)),
+            tokens === '' || hovered ? null : h('span', { style: { color: C.label2, fontSize: '10px', flex: '0 0 auto' } }, tokens)),
             children.length > 0 && isOpen ? children.map((child) => renderNode(child, depth + 1)) : null,
           )
         }
@@ -3652,6 +3844,9 @@ window.__ModuleLoader__.load({
                 background: C.layer1,
                 border: `1px solid ${C.border2}`,
                 borderRadius: '10px',
+                // A raised layer over the conversation: the shadow is what tells the
+                // eye this is a panel ON TOP of the content, not part of it.
+                boxShadow: '0 8px 28px rgba(0, 0, 0, 0.32)',
                 boxSizing: 'border-box',
                 color: C.label1,
                 display: 'flex',
@@ -3661,34 +3856,25 @@ window.__ModuleLoader__.load({
                 pointerEvents: 'auto',
                 position: 'fixed',
                 top: panelTop,
-                width: 'min(272px, calc(100vw - 120px))',
+                // Wide enough that a real agent name is readable without hovering;
+                // 272px left every name clipped to two characters.
+                width: 'min(320px, calc(100vw - 120px))',
                 maxHeight: `calc(100vh - ${panelTopPx}px - 128px)`,
-                zIndex: 55,
+                // Below the Host's menu (70) so an open menu stays clickable on top
+                // of this panel instead of being buried under it.
+                zIndex: 60,
               },
             },
             h('div', { style: { borderBottom: `1px solid ${C.border}`, flex: '0 0 auto', padding: '8px 10px 6px' } },
               h('div', { style: { alignItems: 'center', display: 'flex', gap: '6px' } },
                 h('span', { style: { color: C.label1, flex: '1 1 auto', fontSize: '12px', fontWeight: 600 } }, t('team.overlayTitle')),
-                h('button', {
-                  type: 'button',
-                  title: t('team.refresh'),
-                  onClick: () => {
-                    void load()
-                  },
-                  style: { background: 'transparent', border: `1px solid ${C.border}`, borderRadius: '6px', color: C.label1, cursor: 'pointer', fontSize: '10px', padding: '1px 6px' },
-                }, t('team.refresh')),
-                h('button', {
-                  type: 'button',
-                  title: t('team.close'),
-                  'aria-label': t('team.close'),
-                  onClick: () => setTeamOverlayOpen(false),
-                  style: { background: 'transparent', border: `1px solid ${C.border}`, borderRadius: '6px', color: C.label1, cursor: 'pointer', fontSize: '10px', padding: '1px 6px' },
-                }, '×')),
+                h(OverlayButton, { title: t('team.refresh'), onClick: () => { void load() } }, t('team.refresh')),
+                h(OverlayButton, { title: t('team.close'), 'aria-label': t('team.close'), onClick: () => setTeamOverlayOpen(false) }, '×')),
               h('div', {
                 title: overlayMetaOf(t, state.rooms),
                 style: { color: C.label2, fontSize: '10px', marginTop: '2px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
               }, overlayMetaOf(t, state.rooms) || '—')),
-            h('div', { style: { flex: '1 1 auto', minHeight: 0, overflowY: 'auto', padding: '4px 4px 6px' }, role: 'tree', 'aria-label': t('team.overlayTitle') }, body))
+            h('div', { style: { flex: '1 1 auto', minHeight: 0, overflowY: 'auto', padding: '4px 10px 6px 4px' }, role: 'tree', 'aria-label': t('team.overlayTitle') }, body))
             : null,
           manage.modal)
       }
@@ -3799,7 +3985,7 @@ window.__ModuleLoader__.load({
         // The same management dialog the floating panel uses (0.7.0). Every row
         // on this page gets its own 「管理」 button, so managing a member no longer
         // means reopening the floating panel first.
-        const manage = useTeamManage({ t, rooms: state.rooms })
+        const manage = useTeamManage({ t, rooms: state.rooms, ctx })
         manage.reloadRef.current = load
 
         const open = (node) => {
@@ -4179,7 +4365,7 @@ window.__ModuleLoader__.load({
           }]
 
         // The same shared manage dialog the floating panel and 团队 page use.
-        const manage = useTeamManage({ t, rooms: manageRooms })
+        const manage = useTeamManage({ t, rooms: manageRooms, ctx })
         manage.reloadRef.current = load
 
         const rosterNodes = manageRooms.length === 0
@@ -4618,6 +4804,21 @@ window.__ModuleLoader__.load({
           fontSize: '11px',
         }
 
+        // Search + status filter. A flat list of every descendant is unusable once a
+        // tree has dozens of rows, so finding one by name and hiding the dead rows are
+        // the two things this page owes the user.
+        const [query, setQuery] = useState('')
+        const [onlyRunning, setOnlyRunning] = useState(false)
+        const Input = ui('Input', 'input')
+        const Switch = ui('Switch', 'button')
+        const visibleRows = state.rows.filter((row) => {
+          if (onlyRunning && row.status !== 'running') return false
+          const needle = query.trim().toLowerCase()
+          if (needle === '') return true
+          return [row.label, row.id, row.preview, row.title, row.parentId]
+            .some((field) => typeof field === 'string' && field.toLowerCase().includes(needle))
+        })
+
         const rowOf = (row) => {
           const busy = busyId === row.id
           const stopDisabled = busy
@@ -4651,20 +4852,17 @@ window.__ModuleLoader__.load({
             }, row.label),
             h('span', { style: { color: C.label2, fontSize: '11px', flex: '0 0 auto' } }, shortLabel(row.id)),
             h('span', { style: { flex: '1 1 auto' } }),
-            h('button', {
-              type: 'button',
+            h(OverlayButton, {
               disabled: stopDisabled,
               title: t('subagent.stopHint'),
               onClick: () => setDialog({ action: 'stop', row }),
-              style: { ...ghostButton, opacity: stopDisabled ? 0.5 : 1 },
+              style: { opacity: stopDisabled ? 0.5 : 1 },
             }, busy ? t('subagent.acting') : t('subagent.stop')),
-            h('button', {
-              type: 'button',
+            h(OverlayButton, {
               disabled: deleteDisabled,
               title: row.deletable === true ? t('subagent.deleteHint') : (row.deleteWarning ?? t('subagent.deleteBlocked')),
               onClick: () => setDialog({ action: 'delete', row }),
               style: {
-                ...ghostButton,
                 border: `1px solid ${row.deletable === true ? C.border : C.border2}`,
                 color: row.deletable === true ? C.error : C.label2,
                 opacity: deleteDisabled ? 0.5 : 1,
@@ -4683,7 +4881,7 @@ window.__ModuleLoader__.load({
             : null)
         }
 
-        const rows = state.rows.map(rowOf)
+        const rows = visibleRows.map(rowOf)
         const meta = state.status === 'ready'
           ? t('subagent.meta', {
             total: String(state.counts.total ?? state.rows.length),
@@ -4692,59 +4890,40 @@ window.__ModuleLoader__.load({
           })
           : ''
 
+        // The confirm step is a Host modal: it owns the mask, Escape and the focus
+        // trap, and its buttons are the app's own buttons.
+        const Modal = ui('Modal')
+        const Button = ui('Button', 'button')
         const dialogBox = dialog === null
           ? null
-          : h('div', {
-            role: 'dialog',
-            'aria-modal': 'true',
-            style: {
-              position: 'fixed',
-              inset: 0,
-              background: C.overlay,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              zIndex: 200,
-            },
+          : h(Modal, {
+            open: true,
+            onClose: () => setDialog(null),
+            title: dialog.action === 'delete' ? t('subagent.deleteTitle') : t('subagent.stopTitle'),
+            closeLabel: t('subagent.cancel'),
+            tone: dialog.action === 'delete' ? 'warning' : undefined,
+            footer: h('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end' } },
+              h(Button, {
+                variant: 'ghost',
+                onClick: () => setDialog(null),
+                style: { border: `1px solid ${C.border}`, color: C.label1 },
+              }, t('subagent.cancel')),
+              h(Button, {
+                variant: 'ghost',
+                disabled: busyId !== '',
+                onClick: () => { void run(dialog.action, dialog.row) },
+                style: {
+                  background: C.layer2,
+                  border: `1px solid ${dialog.action === 'delete' ? C.error : C.brand}`,
+                  color: dialog.action === 'delete' ? C.error : C.label1,
+                  fontWeight: 600,
+                },
+              }, busyId === '' ? t('subagent.confirm') : t('subagent.acting'))),
           },
-          h('div', {
-            style: {
-              background: C.layer1,
-              border: `1px solid ${C.border}`,
-              borderRadius: '10px',
-              padding: '18px 20px',
-              maxWidth: '420px',
-              width: 'calc(100% - 48px)',
-              color: C.label1,
-              boxShadow: '0 12px 32px rgba(0, 0, 0, 0.28)',
-            },
-          },
-          h('div', { style: { fontSize: '14px', fontWeight: 600, marginBottom: '8px' } },
-            dialog.action === 'delete' ? t('subagent.deleteTitle') : t('subagent.stopTitle')),
           h('div', { style: { fontSize: '12px', lineHeight: 1.7, color: C.label2, whiteSpace: 'pre-wrap' } },
             dialog.action === 'delete'
               ? t('subagent.deleteBody', { name: dialog.row.label })
-              : t('subagent.stopBody', { name: dialog.row.label })),
-          h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '16px' } },
-            h('button', {
-              type: 'button',
-              onClick: () => setDialog(null),
-              style: ghostButton,
-            }, t('subagent.cancel')),
-            h('button', {
-              type: 'button',
-              disabled: busyId !== '',
-              onClick: () => {
-                void run(dialog.action, dialog.row)
-              },
-              style: {
-                ...ghostButton,
-                border: `1px solid ${C.brand}`,
-                color: C.label1,
-                fontWeight: 600,
-                opacity: busyId === '' ? 1 : 0.55,
-              },
-            }, busyId === '' ? t('subagent.confirm') : t('subagent.acting')))))
+              : t('subagent.stopBody', { name: dialog.row.label })))
 
         return h('div', {
           style: {
@@ -4763,14 +4942,29 @@ window.__ModuleLoader__.load({
           h('div', { style: { fontSize: '16px', fontWeight: 600 } }, t('subagent.title')),
           h('div', { style: { color: C.label2, fontSize: '11px' } }, meta),
           h('span', { style: { flex: '1 1 auto' } }),
-          h('button', {
-            type: 'button',
-            onClick: () => {
-              void load()
-            },
-            style: ghostButton,
-          }, t('subagent.refresh'))),
+          h(OverlayButton, { onClick: () => { void load() } }, t('subagent.refresh'))),
         h('div', { style: { padding: '0 14px 8px', color: C.label2, fontSize: '11px' } }, t('subagent.subtitle')),
+        // The toolbar: one search box and one "running only" switch. Both are Host
+        // controls, so they behave like every other field in the app.
+        state.rows.length > 0
+          ? h('div', { style: { alignItems: 'center', display: 'flex', gap: '12px', padding: '0 14px 10px' } },
+            h(Input, {
+              value: query,
+              placeholder: t('subagent.searchPlaceholder'),
+              'aria-label': t('subagent.searchPlaceholder'),
+              onChange: (event) => setQuery(event.target.value),
+              style: { flex: '0 1 280px', fontSize: '12px' },
+            }),
+            h('div', { style: { alignItems: 'center', display: 'flex', gap: '6px' } },
+              h(Switch, {
+                checked: onlyRunning,
+                onChange: setOnlyRunning,
+                label: t('subagent.onlyRunning'),
+              }),
+              h('span', { style: { color: C.label2, fontSize: '11px' } }, t('subagent.onlyRunning'))),
+            h('span', { style: { flex: '1 1 auto' } }),
+            h('span', { style: { color: C.label2, fontSize: '11px' } }, t('subagent.showing', { shown: String(visibleRows.length), total: String(state.rows.length) })))
+          : null,
         h('div', { style: { padding: '0 14px 8px', color: C.warn, fontSize: '11px', lineHeight: 1.6 } }, t('subagent.limit')),
         state.warnings.length > 0
           ? h('div', { style: { padding: '0 14px 8px', color: C.warn, fontSize: '11px' } },
@@ -4792,11 +4986,13 @@ window.__ModuleLoader__.load({
           : state.rows.length === 0
             ? h('div', { style: { padding: '12px 14px', color: C.label2, fontSize: '12px' } },
               state.status === 'loading' ? t('subagent.loading') : t('subagent.empty'))
-            : h('div', {
-              role: 'list',
-              'aria-label': t('subagent.title'),
-              style: { flex: '1 1 auto', minHeight: 0, overflow: 'auto' },
-            }, rows),
+            : visibleRows.length === 0
+              ? h('div', { style: { padding: '12px 14px', color: C.label2, fontSize: '12px' } }, t('subagent.noMatch'))
+              : h('div', {
+                role: 'list',
+                'aria-label': t('subagent.title'),
+                style: { flex: '1 1 auto', minHeight: 0, overflow: 'auto' },
+              }, rows),
         dialogBox)
       }
     }
@@ -4808,7 +5004,10 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots'],
+      // `remote.session` is a nested Client service: accessing it needs both names
+      // declared, otherwise the proxy throws "Cannot get property remote.session
+      // without inject". The spawn dialog reads the Host model catalog through it.
+      inject: ['slots', 'remote', 'remote.session'],
       apply(ctx) {
         const labelOf = () => {
           try {

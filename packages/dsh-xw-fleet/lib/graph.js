@@ -127,7 +127,10 @@ export function normalizeRooms(doc) {
       members.push({
         id: typeof member.id === 'string' && member.id !== '' ? member.id : shortId(sessionId),
         sessionId,
+        ...typeof member.name === 'string' && member.name !== '' ? { name: member.name } : {},
         route: typeof member.route === 'string' && member.route !== '' ? member.route : undefined,
+        ...member.forked === true ? { forked: true } : {},
+        ...member.retired === true ? { retired: true } : {},
       })
     }
     rooms.push({
@@ -212,8 +215,13 @@ export function collectFamily(rootId, rooms, headers, descendantSeed = []) {
   /** @type {Map<string, { roomId: string, member: object, room: object }>} */
   const memberOf = new Map()
   const roomList = rooms.filter((room) => room.leader === rootId)
+  /** Members kept as a demoted ex-leader: their old subagent children are history. */
+  const retired = new Set()
   for (const room of roomList) {
-    for (const member of room.members) memberOf.set(member.sessionId, { roomId: room.roomId, member, room })
+    for (const member of room.members) {
+      memberOf.set(member.sessionId, { roomId: room.roomId, member, room })
+      if (member.retired === true) retired.add(member.sessionId)
+    }
   }
   const children = childIndex(headers)
   /** @type {Record<string, string | null>} */
@@ -236,6 +244,9 @@ export function collectFamily(rootId, rooms, headers, descendantSeed = []) {
     if (typeof id !== 'string' || id === '' || seen.has(id)) continue
     seen.add(id)
     ids.push(id)
+    // A demoted ex-leader keeps its old subagent children in the log, but they were
+    // replaced by the promoted leader's peer sessions; showing both is a duplicate.
+    if (retired.has(id)) continue
     for (const child of children.get(id) ?? []) queue.push(child)
   }
   return { rootId, memberOf, roomList, ids, parents }

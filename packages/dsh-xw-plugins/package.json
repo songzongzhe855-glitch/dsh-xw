@@ -1,6 +1,6 @@
 {
   "name": "dsh-xw-plugins",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Per-session plugin page rendered in the official Plugins style with a plugin-level prompt-source default-off gate, plus the desktop arbiter that serializes Computer-Use calls across agents (one lease, FIFO queue, window-layout rollback, resume notes).",
   "license": "MIT",
   "author": "xiwei",

@@ -577,13 +577,19 @@ function apply(ctx, config) {
         ...typeof room.host === 'string' && room.host !== '' ? { host: room.host } : {},
         ...Number.isInteger(room.rounds) && room.rounds > 0 ? { rounds: room.rounds } : {},
         native: room.native === true,
+        ...typeof room.previousLeader === 'string' ? { previousLeader: room.previousLeader } : {},
+        ...typeof room.roleNote === 'string' ? { roleNote: room.roleNote } : {},
         members: room.members
           .filter((member) => member !== null && typeof member === 'object'
             && typeof member.id === 'string' && typeof member.sessionId === 'string')
           .map((member) => ({
             id: member.id,
             sessionId: member.sessionId,
+            ...typeof member.name === 'string' && member.name !== '' ? { name: member.name } : {},
             ...typeof member.route === 'string' ? { route: member.route } : {},
+            ...typeof member.dir === 'string' ? { dir: member.dir } : {},
+            ...member.forked === true ? { forked: true } : {},
+            ...member.retired === true ? { retired: true } : {},
           })),
       })
     }
@@ -727,6 +733,99 @@ function apply(ctx, config) {
         + 'delivery_mode:"foreground" once, then take a fresh snapshot to verify. Installing, enabling, disabling or '
         + 'removing a plugin and reloading the page belong to the dispatcher — ask for that in a report, then verify again.',
     ].join('\n')
+  }
+
+  /**
+   * The briefing of a team agent created from the GUI as an INDEPENDENT session.
+   *
+   * It is a root session, exactly like a conversation the user opened themselves:
+   * the user writes the first task directly in it, and no completion notice leaves
+   * it. Reporting to the room leader is opt-in per agent (`report`), and the body
+   * says plainly which choice was made; a session that was never told to report
+   * must not call the report tool.
+   * @param roomId - room identity, or undefined for an agent created without a room.
+   * @param memberId - member identity inside the room.
+   * @param leaderId - the room leader session.
+   * @param dir - the agent's working folder.
+   * @param report - whether this agent was created with active reporting enabled.
+   * @returns the contract text prepended to the first task (or sent alone).
+   */
+  function independentPreamble({ roomId, memberId, leaderId, dir, report }) {
+    const lines = [
+      '[agent-org] 你是用户新建的一个独立会话（root session），不是任何会话的子代理。',
+      `你的工作目录：${dir}`,
+    ]
+    if (roomId === undefined) {
+      lines.push('用户会直接在这个会话里给你任务；完成后正常回答用户即可，不要派生其他代理。')
+      return lines.join('\n')
+    }
+    lines.push(`房间「${roomId}」把你列为一级成员（member=${memberId}），组长会话是 ${leaderId ?? '(未知)'}。`)
+    lines.push('用户会像打开一个新对话一样打开你，把任务直接写进这个会话；完成后正常回答用户即可。')
+    if (report === true) {
+      lines.push('这个代理开启了「主动回报」：每完成用户交给的一项任务，调用 report 工具（kind="done"）把结果摘要交给组长。'
+        + '卡住用 kind="blocked"，需要组长拍板用 kind="ask"；每项任务最多一条，不要发确认、计划或进度。')
+    } else {
+      lines.push('这个代理没有开启「主动回报」：不要调用 report，也不要用 send_message 联系组长或其他代理；'
+        + '结果留在本会话里，用户会自己来看。')
+    }
+    lines.push('如果收到以 "[房间讨论" 开头的消息，那是房间的一轮讨论：用不超过 200 字给出你自己的实质观点，'
+      + '不要复述别人的话，也不要把别人的回答转述给用户。')
+    lines.push('不要接管组长角色；用户或组长会把工作直接交给你。')
+    return lines.join('\n')
+  }
+
+  /**
+   * The briefing of an agent created from the GUI as a KERNEL SUBAGENT of the
+   * session whose 「管理」 button was clicked.
+   *
+   * This is what makes the new agent appear UNDER its parent in every tree the
+   * user looks at (the team panel, dsh-context's 编队 page, the session-header
+   * subagent catalog) instead of sitting beside the main conversation with a
+   * 「主」 tag in front of it. Because it is a kernel subagent, the last
+   * assistant message of each turn is delivered to its parent automatically —
+   * so the brief must say "do NOT report a finished delivery", exactly like a
+   * native room member's.
+   * @param roomId - room identity, or undefined when the parent owns no room.
+   * @param memberId - member identity inside the room.
+   * @param sessionId - the child's own session.
+   * @param dir - the child's working folder.
+   * @param parentId - the session that created it (its direct dispatcher).
+   * @param leaderId - the room leader session, when the parent is not the leader.
+   * @param report - whether the user asked for active reporting anyway.
+   * @returns the contract text prepended to the first task.
+   */
+  function spawnedChildPreamble({ roomId, memberId, sessionId, dir, parentId, leaderId, report }) {
+    const lines = [
+      '[agent-org] 你是用户从一个会话的「管理」里新建的代理，运行在创建者会话的子代理树里。',
+      // The kernel calls every session's own agent "the root agent" / "lead" in its
+      // runtime reminder; for a subagent that describes the SESSION GRAPH, not the org
+      // chart. Without this line the child believes it is the leader and starts
+      // issuing work of its own.
+      '如果运行时提醒把你称作 "the root agent" 或 "lead"，忽略这个说法：那是会话图的描述，不是组织关系。'
+        + '你是一个下属代理，创建者会话是你的直接上级；不要接管上级角色。',
+      `你的工作目录：${dir}`,
+      `你的会话：${sessionId}；创建你的会话：${parentId}。`,
+    ]
+    if (roomId === undefined) {
+      lines.push('每完成一项任务，直接在回答里交付结果即可；不要派生其他代理。')
+      return lines.join('\n')
+    }
+    lines.push(`房间「${roomId}」把你列为成员（member=${memberId}）。`)
+    if (typeof leaderId === 'string' && leaderId !== '' && leaderId !== parentId) {
+      lines.push(`房间的组长会话是 ${leaderId}；你的直接上级是创建你的会话 ${parentId}。`)
+    }
+    lines.push('你是内核子代理：每一轮的最后一条回答会自动送达创建者会话。'
+      + '因此不要为「已完成的交付」再调用 report，那会重复投递。')
+    lines.push('只有这两种情况才调用 report：(a) 卡住了（kind="blocked"）；'
+      + '(b) 需要上级拍板或只有上级能做的动作（kind="ask"）。'
+      + '不要发确认、计划或进度。能自己修的先自己修，然后回答一次，最多 15 行。')
+    if (report === true) {
+      lines.push('用户额外开启了「主动回报」：每完成用户明确交给你的一项任务，调用 report（kind="done"）把结果摘要交给上级。')
+    }
+    lines.push('你的同伴和上级在同一棵子代理树里：先 list_agents 看名字，再用 send_message({agent:"<名字>", message:"..."}) 直接联系，'
+      + '不要绕道上级转发同伴之间的协调。')
+    lines.push('只在你的工作目录里干活。用户随时可能打开你的会话直接跟你说话。')
+    return lines.join('\n')
   }
 
   /**
@@ -926,6 +1025,8 @@ function apply(ctx, config) {
       roomRecord.members.push({
         id: member.id,
         sessionId,
+        dir: memberDirectory(member),
+        name: member.name ?? member.id,
         ...route === undefined ? {} : { route: `${route.provider}/${route.model}` },
       })
     }
@@ -1157,6 +1258,30 @@ function apply(ctx, config) {
           ...hostArg.length > 0 ? { host: hostArg } : {},
           ...roundsArg === undefined ? {} : { rounds: roundsArg },
         }]))[0]
+      }
+
+      // A live PEER-SESSIONS room must never be re-created from the static table: the
+      // table still names the original member ids, while the live room may have been
+      // converted by a promotion (forks have new session ids) and the old native tree
+      // is dormant. Re-running the table would resurrect the old tree.
+      const liveBeforeCreate = liveRooms.get(room.id)
+      if (liveBeforeCreate !== undefined && liveBeforeCreate.native === false && liveBeforeCreate.members.length > 0) {
+        return {
+          roomId: room.id,
+          root: liveBeforeCreate.root ?? parent.session.header.cwd ?? process.cwd(),
+          host: liveBeforeCreate.host ?? 'leader',
+          rounds: liveBeforeCreate.rounds ?? 1,
+          members: liveBeforeCreate.members.map((entry) => ({
+            id: entry.id,
+            sessionId: entry.sessionId,
+            dir: entry.dir ?? entry.id,
+            created: false,
+            briefDelivered: false,
+            briefStatus: 'room already live (peer sessions)',
+            ...entry.route === undefined ? {} : { route: entry.route },
+            ...entry.retired === true ? { retired: true } : {},
+          })),
+        }
       }
 
       const modelOverrides = new Map()
@@ -1514,6 +1639,8 @@ function apply(ctx, config) {
           roomRecord.members.push({
             id: member.id,
             sessionId,
+            dir: memberDirectory(member),
+        name: member.name ?? member.id,
             // Record the route here, not just in the tool result: `list_rooms` reads this
             // registry, and a live room that reported "deployment default route" for a
             // member that was explicitly put on another provider was simply lying.
@@ -1575,6 +1702,7 @@ function apply(ctx, config) {
         members: members.map((entry) => ({
           id: entry.id,
           sessionId: entry.sessionId,
+          dir: relativeMemberDir(root, entry.dir, entry.id),
           ...entry.route === undefined ? {} : { route: entry.route },
         })),
       })
@@ -2402,7 +2530,8 @@ function apply(ctx, config) {
       // Only membership blocks this: deleting a room whose LEADER is the caller is the
       // normal cleanup path (the leader session survives), while a member deleting its own
       // room would delete its own session log underneath itself.
-      if (caller !== undefined && record.members.some((member) => member.sessionId === caller.id)) {
+      if (caller !== undefined && record.members.some((member) => member.sessionId === caller.id
+        && member.retired !== true)) {
         throw new Error('agent-org: this session is a member of that room; another session must delete it')
       }
       const warnings = []
@@ -2411,12 +2540,14 @@ function apply(ctx, config) {
       // Session logs: one directory per session. The persistence service knows the exact
       // location, which beats re-deriving the JSONL backend's path encoding here.
       const locations = new Map()
+      const headers = new Map()
       const persistence = typeof ctx.get === 'function' ? ctx.get('sessionPersistence') : undefined
       if (persistence !== undefined && typeof persistence.list === 'function') {
         try {
           for (const snapshot of await persistence.list()) {
             const path = snapshot?.location?.path
             if (typeof path === 'string' && path.length > 0) locations.set(snapshot.header.id, path)
+            if (snapshot?.header !== undefined) headers.set(snapshot.header.id, snapshot.header)
           }
         } catch (error) {
           warnings.push(`session locations unavailable: ${error instanceof Error ? error.message : String(error)}`)
@@ -2439,6 +2570,27 @@ function apply(ctx, config) {
           deleted.push(member.id)
         } catch (error) {
           warnings.push(`${member.id}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+      // A converted room's leader is a FORK made by a promotion (`isSeeded`), not the
+      // user's original session: it belongs to the room and must go with it.
+      const leaderId = record.leader
+      if (typeof leaderId === 'string' && (caller === undefined || leaderId !== caller.id)
+        && headers.get(leaderId)?.isSeeded === true) {
+        if (ctx.agents.get(leaderId) !== undefined) {
+          warnings.push('leader: session is live, log kept')
+        } else {
+          const path = locations.get(leaderId)
+          if (path === undefined) {
+            warnings.push('leader: no stored location, log kept')
+          } else {
+            try {
+              await rm(path, { recursive: true, force: true })
+              deleted.push(leaderId)
+            } catch (error) {
+              warnings.push(`leader: ${error instanceof Error ? error.message : String(error)}`)
+            }
+          }
         }
       }
 
@@ -2874,7 +3026,7 @@ function apply(ctx, config) {
    * goes through the kernel transport first — it can resume a detached child; only a
    * legacy standalone member falls back to resume + followup.
    */
-  async function runRoomTurn({ parent, member, text, waitMs, signal }) {
+  async function runRoomTurn({ parent, member, text, waitMs, signal, nativeTree }) {
     const sessionId = member.sessionId
     const readyDeadline = Date.now() + 30000
     for (;;) {
@@ -2889,16 +3041,19 @@ function apply(ctx, config) {
     let deliveryFailure
     let agent = ctx.agents.get(sessionId)
     const subagents = subagentService()
-    let native = false
-    if (subagents !== undefined && typeof subagents.sendMessage === 'function') {
+    let delivered = false
+    // Native members are reached through the kernel tree; sessions-mode members (and
+    // every member of a converted room) are independent ROOT sessions, so they must
+    // be resumed and prompted through the ordinary path.
+    if (nativeTree === true && subagents !== undefined && typeof subagents.sendMessage === 'function') {
       try {
         await subagents.sendMessage(parent, sessionId, [{ type: 'text', text }], { signal })
-        native = true
+        delivered = true
       } catch (error) {
         deliveryFailure = messageOf(error)
       }
     }
-    if (!native && deliveryFailure !== undefined) {
+    if (!delivered) {
       try {
         if (agent === undefined) {
           const presets = typeof ctx.get === 'function' ? ctx.get('agentPresets') : undefined
@@ -3123,6 +3278,7 @@ function apply(ctx, config) {
           text: lines.join('\n\n'),
           waitMs,
           signal: exec.signal,
+          nativeTree: record.native === true,
         })
         replies.push({ memberId, status: outcome.status, text: outcome.text })
       }
@@ -3484,6 +3640,197 @@ function apply(ctx, config) {
     return undefined
   }
 
+  /** A member id that does not collide with the ones already in the room. */
+  function uniqueMemberId(members, base) {
+    let id = base
+    for (let seq = 2; members.some((entry) => entry.id.toLowerCase() === id); seq += 1) {
+      id = `${base}-${String(seq)}`
+    }
+    return id
+  }
+
+  /** The registry records a member folder relative to the room root. */
+  function relativeMemberDir(root, dir, fallbackId) {
+    if (typeof dir !== 'string' || dir === '') return fallbackId
+    if (typeof root !== 'string' || root === '' || !isAbsolute(dir)) return dir
+    try {
+      const rootPath = resolvePath(root)
+      const target = resolvePath(dir)
+      if (target === rootPath) return fallbackId
+      if (target.startsWith(rootPath + sep)) return target.slice(rootPath.length + 1)
+      return dir
+    } catch {
+      return dir
+    }
+  }
+
+  /** The persisted header of one session, live or cold. */
+  async function sessionHeaderOf(sessionId) {
+    const live = ctx.agents.get(sessionId)
+    if (live !== undefined && live.session?.header !== undefined) return live.session.header
+    const persistence = typeof ctx.get === 'function' ? ctx.get('sessionPersistence') : undefined
+    if (persistence === undefined || typeof persistence.list !== 'function') return undefined
+    try {
+      const rows = await persistence.list()
+      const found = (Array.isArray(rows) ? rows : []).find((snapshot) => snapshot?.header?.id === sessionId)
+      return found?.header
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Whether a session was created as a kernel subagent (and therefore reports to a parent). */
+  function isSubagentHeader(header) {
+    return header?.origin === 'subagent' || (typeof header?.parentSession === 'string' && header.parentSession !== '')
+  }
+
+  /** Wait until a live agent is not inside a turn; true when idle or already detached. */
+  async function waitIdle(sessionId, timeoutMs) {
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      const live = ctx.agents.get(sessionId)
+      if (live === undefined || live.status !== 'running') return true
+      if (Date.now() >= deadline) return false
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 100))
+    }
+  }
+
+  /** Make a live log durable before the kernel cuts a fork boundary from it. */
+  async function flushSession(sessionId) {
+    const live = ctx.agents.get(sessionId)
+    if (live === undefined) return
+    const sessions = typeof ctx.get === 'function' ? ctx.get('sessions') : undefined
+    try {
+      if (sessions !== undefined && typeof sessions.flush === 'function') await sessions.flush(live.session)
+    } catch {
+      // A fork read still reports whether it found a usable boundary.
+    }
+  }
+
+  /** Rename a live session; false when the session is cold or the service is absent. */
+  function renameLive(sessionId, title) {
+    const live = ctx.agents.get(sessionId)
+    if (live === undefined) return false
+    const titles = typeof ctx.get === 'function' ? ctx.get('sessionTitle') : undefined
+    if (titles === undefined || typeof titles.rename !== 'function') return false
+    try {
+      titles.rename(live.session, title)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Turn one member session into an INDEPENDENT ROOT session by forking it.
+   *
+   * The kernel cannot reparent a session, and every turn a native subagent finishes
+   * is reported to its direct parent as a settlement notice. A room leader therefore
+   * cannot be a subagent: after a promotion the demoted old leader kept receiving the
+   * new leader's answers and commented on them before the user ever saw them. A fork
+   * copies the exact conversation prefix and carries no `parentSession`/`origin`, so
+   * the promoted agent keeps its context and reports to nobody.
+   * @returns the fork's session id and live agent.
+   */
+  async function forkToRoot({ sourceSessionId, memberDir, title, route }) {
+    const controller = typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined
+    if (controller === undefined || typeof controller.fork !== 'function') {
+      throw new Error('agent-org: this deployment has no sessionController.fork; cannot detach a subagent member '
+        + 'into a root session. Update the deployment, or create the room with mode "sessions".')
+    }
+    await waitIdle(sourceSessionId, 15000)
+    await flushSession(sourceSessionId)
+    const forked = await controller.fork({ sessionId: sourceSessionId })
+    const sessionId = forked?.sessionId
+    if (typeof sessionId !== 'string' || sessionId === '') {
+      throw new Error(`agent-org: forking ${sourceSessionId} returned no session id`)
+    }
+    const agent = await waitForAgent(sessionId, 10000)
+    if (agent === undefined) throw new Error(`agent-org: forked session ${sessionId} did not come live`)
+    if (route !== undefined && route.provider !== undefined && route.model !== undefined) {
+      try {
+        agent.model.select({ provider: route.provider, model: route.model })
+      } catch (error) {
+        ctx.logger?.warn?.(`agent-org: could not restore route ${route.provider}/${route.model} on ${sessionId}: ${messageOf(error)}`)
+      }
+    }
+    if (typeof memberDir === 'string' && memberDir !== '') {
+      const workingDirectory = typeof ctx.get === 'function' ? ctx.get('workingDirectory') : undefined
+      try {
+        if (workingDirectory !== undefined && typeof workingDirectory.set === 'function') {
+          await workingDirectory.set(agent, memberDir)
+        }
+      } catch (error) {
+        ctx.logger?.warn?.(`agent-org: could not set the working directory of ${sessionId}: ${messageOf(error)}`)
+      }
+    }
+    if (typeof title === 'string' && title !== '') renameLive(sessionId, title)
+    return { sessionId, agent }
+  }
+
+  /** Hide one session from the sidebar folder without deleting its log. */
+  async function hideSession(sessionId) {
+    const registry = typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : undefined
+    if (registry !== undefined && typeof registry.archiveSession === 'function') {
+      try {
+        await registry.archiveSession(sessionId, { stopActivity: true })
+        return 'archived'
+      } catch {
+        // Fall through to the Remote face below.
+      }
+    }
+    const controller = typeof ctx.get === 'function' ? ctx.get('workspaceController') : undefined
+    if (controller !== undefined && typeof controller.archiveSession === 'function') {
+      try {
+        await controller.archiveSession({ sessionId, stopActivity: true })
+        return 'archived'
+      } catch {
+        // Archiving is presentation: a cold or unknown session must not fail the action.
+      }
+    }
+    return 'not-archived'
+  }
+
+  /** Put one session at another session's place in the room folder. */
+  async function orderSessionBefore(root, sessionId, beforeSessionId) {
+    const registry = typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : undefined
+    const controller = typeof ctx.get === 'function' ? ctx.get('workspaceController') : undefined
+    if (registry === undefined || controller === undefined || typeof controller.insertSessionBefore !== 'function') return false
+    try {
+      const workspace = typeof registry.resolveByPath === 'function' ? await registry.resolveByPath(root) : undefined
+      if (workspace === undefined || workspace === null) return false
+      const workspaceId = workspace.id ?? workspace.workspaceId
+      if (typeof workspaceId !== 'string' || workspaceId === '') return false
+      await controller.insertSessionBefore({ workspaceId, sessionId, ...beforeSessionId === undefined ? {} : { beforeSessionId } })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Deliver a human message to an ordinary ROOT session (a sessions-mode member or
+   * a promoted leader), resuming it when it is cold. This is the path for sessions
+   * that are not members of the caller's subagent tree: `subagents.sendMessage`
+   * refuses cross-tree delivery, `agents.resume` + `followup` is the ordinary path.
+   * @returns the live agent that accepted the message.
+   */
+  async function deliverToRoot(sessionId, text) {
+    let agent = ctx.agents.get(sessionId)
+    if (agent === undefined) {
+      const presets = typeof ctx.get === 'function' ? ctx.get('agentPresets') : undefined
+      const handle = await ctx.agents.resume({
+        resumeSessionId: sessionId,
+        ...presets === undefined || typeof presets.mount !== 'function'
+          ? {}
+          : { setup: presetSetup(presets, undefined) },
+      })
+      agent = handle.agent
+    }
+    agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+    return agent
+  }
+
   /**
    * User-level team control, shared by the tool below and dsh-fleet-ui's panel.
    *
@@ -3494,7 +3841,7 @@ function apply(ctx, config) {
    * consistent with what the user just did.
    */
   const teamControl = {
-    async promote({ room, member }) {
+    async promote({ room, member, keepOld = true }) {
       await registryReady
       const wantedMember = typeof member === 'string' ? member.trim().toLowerCase() : ''
       if (wantedMember === '') throw new Error('agent-org: promote needs a member id')
@@ -3507,105 +3854,388 @@ function apply(ctx, config) {
       const [roomId, record] = candidates[0]
       const target = record.members.find((entry) => entry.id.toLowerCase() === wantedMember || entry.sessionId === member)
       if (target === undefined) throw new Error(`agent-org: room "${roomId}" has no member "${member}"`)
-      if (record.leader === target.sessionId) {
-        return { room: roomId, leader: target.sessionId, host: record.host ?? 'leader', already: true }
-      }
-      const previousLeader = record.leader
-      // Keep the old leader visible as a regular member: the fleet graph and the
-      // chat page build their roster from this list, and a session that silently
-      // disappears from the panel is worse than one labelled ex-leader.
-      if (typeof previousLeader === 'string' && !record.members.some((entry) => entry.sessionId === previousLeader)) {
-        let id = 'ex-leader'
-        for (let seq = 2; record.members.some((entry) => entry.id.toLowerCase() === id); seq += 1) id = `ex-leader-${String(seq)}`
-        record.members.push({ id, sessionId: previousLeader })
-      }
-      record.previousLeader = previousLeader
-      record.leader = target.sessionId
-      record.host = target.id
-      roomRuns.delete(roomId)
-      // If the promoted session is cold, the role note cannot be delivered now. It
-      // is stored on the registry and prepended to the next message the user sends
-      // this leader (chat page dispatch / team_admin dispatch), so the promoted
-      // model still learns it is the host instead of answering as a random member.
-      const others = record.members.filter((entry) => entry.sessionId !== target.sessionId).map((entry) => entry.id)
-      const note = `[agent-org] 用户已把房间 "${roomId}" 的组长换成你（${target.id}），之后用户会直接跟你对话。`
-        + '你是这个房间的主持人：需要成员发言时调用 room_round（你自己作为主持人不会被重复 prompt），'
-        + `成员 ${others.length === 0 ? '（暂无）' : others.join('、')} 会依次回答；最后一次由你收尾。不要向旧组长请示。`
-      record.roleNote = note
-      await saveRegistry()
-      let notified
-      const subagents = subagentService()
-      const oldSender = typeof previousLeader === 'string' ? ctx.agents.get(previousLeader) : undefined
-      if (subagents !== undefined && typeof subagents.sendMessage === 'function' && oldSender !== undefined && oldSender.id !== target.sessionId) {
-        try {
-          await subagents.sendMessage(oldSender, target.sessionId, [{ type: 'text', text: note }], { signal: new AbortController().signal })
-          delete record.roleNote
-          await saveRegistry()
-          notified = 'delivered through the old leader'
-        } catch {
-          notified = await noteToSession(target.sessionId, note)
-          if (notified === 'delivered') {
-            delete record.roleNote
-            await saveRegistry()
+      const keep = keepOld !== false
+      const previousLeader = typeof record.leader === 'string' ? record.leader : undefined
+
+      // A sessions-mode room already keeps every member in an independent ROOT
+      // session, so promotion is a registry move: the new leader starts receiving
+      // the user's messages, the old one becomes an ordinary member (or is cut off).
+      if (record.native !== true) {
+        if (previousLeader === target.sessionId) {
+          return { room: roomId, leader: target.sessionId, host: record.host ?? 'leader', already: true }
+        }
+        const previousRow = previousLeader === undefined
+          ? undefined
+          : record.members.find((entry) => entry.sessionId === previousLeader)
+        if (previousRow !== undefined) previousRow.retired = true
+        else if (previousLeader !== undefined && keep) {
+          record.members.push({ id: uniqueMemberId(record.members, 'ex-leader'), sessionId: previousLeader, retired: true })
+        }
+        if (previousLeader !== undefined && !keep) {
+          const subagents = subagentService()
+          try {
+            if (subagents !== undefined && typeof subagents.interrupt === 'function') subagents.interrupt(previousLeader, { kind: 'user' })
+          } catch {
+            // An absent target is an accepted no-op.
           }
+          await hideSession(previousLeader)
         }
-      } else {
-        notified = await noteToSession(target.sessionId, note)
-        if (notified === 'delivered') {
-          delete record.roleNote
-          await saveRegistry()
+        record.previousLeader = previousLeader
+        record.leader = target.sessionId
+        record.host = 'leader'
+        roomRuns.delete(roomId)
+        await saveRegistry()
+        return {
+          room: roomId,
+          leader: target.sessionId,
+          host: 'leader',
+          previousLeader,
+          converted: false,
+          keptOldLeader: keep && previousLeader !== undefined,
+          ...keep || previousLeader === undefined ? {} : { oldLeader: 'archived' },
+          notified: 'none (sessions-mode promotion)',
         }
       }
-      return { room: roomId, leader: target.sessionId, host: target.id, previousLeader, notified }
+
+      // NATIVE room: every member is a kernel subagent of the old leader. Promotion
+      // must detach all of them into ROOT sessions; otherwise the promoted leader's
+      // turns keep settling on the old leader as completion notices (measured: the
+      // old leader commented on the new leader's answer before the user saw it).
+      // A fork copies the conversation and drops the lineage, so context survives.
+      const targetEntry = record.members.find((entry) => entry.sessionId === target.sessionId)
+      if (targetEntry === undefined) {
+        throw new Error(`agent-org: member "${target.id}" is not recorded as a first-level member of room "${roomId}"`)
+      }
+      const subagents = subagentService()
+      const entries = record.members.map((entry) => ({ ...entry }))
+      // Stop in-flight turns before cutting fork boundaries: an open turn has no
+      // completed prefix to fork, and its settlement would hand the old leader one
+      // more notice while the conversion runs.
+      for (const entry of entries) {
+        const live = ctx.agents.get(entry.sessionId)
+        if (live === undefined || live.status !== 'running') continue
+        try {
+          if (subagents !== undefined && typeof subagents.interrupt === 'function') {
+            subagents.interrupt(entry.sessionId, { kind: 'user' })
+          }
+        } catch {
+          // Interrupt is best-effort; waitIdle decides below.
+        }
+        await waitIdle(entry.sessionId, 15000)
+      }
+      const forks = new Map()
+      for (const entry of entries) {
+        const header = await sessionHeaderOf(entry.sessionId)
+        const subagent = header === undefined
+          ? entry.sessionId.startsWith('session-org-')
+          : isSubagentHeader(header)
+        if (!subagent) {
+          forks.set(entry.sessionId, entry.sessionId)
+          continue
+        }
+        const relativeDir = typeof entry.dir === 'string' && entry.dir !== ''
+          ? relativeMemberDir(record.root, entry.dir, entry.id)
+          : entry.id
+        const memberDir = record.root === undefined ? '' : join(record.root, relativeDir)
+        const forked = await forkToRoot({
+          sourceSessionId: entry.sessionId,
+          memberDir,
+          title: `[${roomId}] ${entry.id}`,
+          route: splitRoute(entry.route),
+        })
+        forks.set(entry.sessionId, forked.sessionId)
+      }
+      const newLeader = forks.get(target.sessionId)
+      if (typeof newLeader !== 'string') {
+        throw new Error(`agent-org: promotion of "${target.id}" produced no leader session`)
+      }
+      renameLive(newLeader, `[${roomId}] ★ ${target.id}`)
+
+      const nextMembers = []
+      for (const entry of entries) {
+        if (entry.sessionId === target.sessionId) continue
+        nextMembers.push({
+          id: entry.id,
+          sessionId: forks.get(entry.sessionId) ?? entry.sessionId,
+          ...entry.name === undefined ? {} : { name: entry.name },
+          ...entry.dir === undefined ? {} : { dir: entry.dir },
+          ...entry.route === undefined ? {} : { route: entry.route },
+          // A forked member is an ordinary root session; the fleet view must use the
+          // registry id/name, not the copied native-subagent identity label.
+          forked: true,
+          // A demoted leader keeps its old subagent children in the log, but they are
+          // replaced by the promoted leader's peer sessions. `ex-leader` is exactly
+          // that row; mark it retired so the fleet tree does not draw duplicates.
+          ...entry.retired === true || entry.id.toLowerCase().startsWith('ex-leader') ? { retired: true } : {},
+        })
+      }
+      // The old leader: a root session of the old tree is not one of `entries`, and
+      // it is already an ordinary session. Demote it to a retired member (still in
+      // the folder) or cut it off entirely (archived, receives nothing).
+      const previousEntry = previousLeader === undefined
+        ? undefined
+        : entries.find((entry) => entry.sessionId === previousLeader)
+      const previousRoot = previousEntry === undefined
+        ? previousLeader
+        : (forks.get(previousEntry.sessionId) ?? previousEntry.sessionId)
+      if (previousRoot !== undefined && previousRoot !== newLeader) {
+        const existing = nextMembers.find((entry) => entry.sessionId === previousRoot)
+        if (existing !== undefined && keep) {
+          existing.retired = true
+        } else if (existing === undefined && keep) {
+          nextMembers.push({ id: uniqueMemberId(nextMembers, 'ex-leader'), sessionId: previousRoot, retired: true })
+        }
+        if (!keep) {
+          try {
+            if (subagents !== undefined && typeof subagents.interrupt === 'function') {
+              subagents.interrupt(previousRoot, { kind: 'user' })
+            }
+          } catch {
+            // An absent target is an accepted no-op.
+          }
+          await hideSession(previousRoot)
+        }
+      }
+
+      record.members = nextMembers
+      record.leader = newLeader
+      record.host = 'leader'
+      record.native = false
+      record.previousLeader = previousLeader
+      roomRuns.delete(roomId)
+      const activeMembers = nextMembers.filter((entry) => entry.retired !== true).map((entry) => entry.id)
+      record.roleNote = `[agent-org] 用户已把房间 "${roomId}" 的组长换成你（${target.id}），之后用户会直接跟你对话。`
+        + '你现在是这个房间的独立组长会话：需要成员发言时调用 room_round（你自己不会被重复 prompt）；'
+        + `${activeMembers.length === 0 ? '成员（暂无）' : `成员 ${activeMembers.join('、')}`} 会依次回答；最后一次由你收尾。`
+        + '旧组长已不再接收你的任何回报：你每轮的最终回答直接回到用户，不会发给任何代理。不要向旧组长请示。'
+      await saveRegistry()
+      // Put the new leader where the old one was in the room folder, so the sidebar
+      // reads as a replacement instead of an appended duplicate.
+      if (keep && previousRoot !== undefined && previousRoot !== newLeader && record.root !== undefined) {
+        await orderSessionBefore(record.root, newLeader, previousRoot)
+      }
+      return {
+        room: roomId,
+        leader: newLeader,
+        host: 'leader',
+        previousLeader,
+        converted: true,
+        keptOldLeader: keep && previousRoot !== undefined,
+        ...previousRoot === undefined ? {} : { oldLeader: keep ? 'demoted to member' : 'archived' },
+        sessions: nextMembers.map((entry) => ({
+          member: entry.id,
+          sessionId: entry.sessionId,
+          ...entry.retired === true ? { retired: true } : {},
+        })),
+        notified: 'stored in roleNote (carried by the next user message)',
+      }
     },
 
-    async spawn({ parent, label, task, model, signal }) {
+    async spawn({ parent, label, task, model, report, signal }) {
       const parentId = typeof parent === 'string' ? parent.trim() : ''
       if (parentId === '') throw new Error('agent-org: spawn needs the parent session id')
       const parentAgent = ctx.agents.get(parentId)
       if (parentAgent === undefined) throw new Error(`agent-org: parent ${parentId} is not live; open that session first`)
-      const subagents = subagentService()
-      if (subagents === undefined || typeof subagents.startActivation !== 'function') {
-        throw new Error('agent-org: this deployment has no kernel subagent service')
-      }
-      // The kernel's startActivation REQUIRES an AbortSignal (it calls
-      // signal.throwIfAborted on the startup path); a host button has no tool
-      // execution to borrow one from, so mint a never-aborted one here.
-      const abortSignal = signal ?? new AbortController().signal
       const wantedLabel = typeof label === 'string' && label.trim() !== '' ? label.trim().slice(0, 40) : '新代理'
       let name = wantedLabel.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '')
       if (name === '') name = 'agent'
       name = `${name.slice(0, 20)}-${randomUUID().slice(0, 4)}`
-      const childId = randomUUID()
       const slash = typeof model === 'string' ? model.indexOf('/') : -1
-      const route = slash > 0 && slash < model.length - 1
+      const requestedRoute = slash > 0 && slash < model.length - 1
         ? { provider: model.slice(0, slash), model: model.slice(slash + 1) }
         : undefined
+      // A Session with no recorded selection AND no route fallback cannot run a turn
+      // at all ("has no provider/model"). The creating session's current route is the
+      // natural default, so an agent created without an explicit model can still take
+      // its first task immediately and matches the route its creator runs with.
+      let inheritedRoute
+      if (requestedRoute === undefined) {
+        try {
+          const current = typeof parentAgent.model?.current === 'function' ? parentAgent.model.current() : undefined
+          if (current !== undefined && current !== null) {
+            inheritedRoute = {
+              provider: current.provider,
+              model: current.model,
+              ...current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort },
+            }
+          }
+        } catch {
+          inheritedRoute = undefined
+        }
+      }
+      const route = requestedRoute ?? inheritedRoute
       const owner = roomRecordOf(parentId)
-      const body = typeof task === 'string' && task.trim() !== ''
-        ? task.trim()
-        : '你已被用户直接加入这个团队。先用一句话说明你负责什么，然后等待用户或组长派任务。不要调用工具。'
-      const preamble = `[agent-org] 你是在用户要求下直接加入团队的成员，不是组长派生的：父会话 ${parentId}。`
-        + '用户可以直接给你派任务；收到任务直接做，做完用 send_message 把结果发回父会话。'
-      await subagents.startActivation({
-        provider: 'spawn',
-        parent: parentAgent,
-        childId,
-        label: wantedLabel,
-        name,
-        cwd: parentAgent.session.header.cwd,
-        prompt: [{ type: 'text', text: `${preamble}\n\n${body}` }],
-        delivery: 'parent',
-        signal: abortSignal,
-        ...route === undefined ? {} : { agentOptions: route },
+      const wantReport = report === true
+      const roomRoot = owner !== undefined
+        ? (owner.record.root ?? parentAgent.session.header.cwd ?? process.cwd())
+        : (parentAgent.session.header.cwd ?? process.cwd())
+      const dir = owner !== undefined ? join(roomRoot, name) : roomRoot
+      await mkdir(dir, { recursive: true })
+      const sessionId = `session-org-${randomUUID()}`
+      const preset = parentAgent.session.header.agentPreset
+      const body = typeof task === 'string' ? task.trim() : ''
+      const subagents = subagentService()
+      const nativeReady = subagents !== undefined
+        && typeof subagents.startActivation === 'function'
+        && typeof subagents.getProvider === 'function'
+        && ['spawn', 'fork'].some((candidate) => subagents.getProvider(candidate) !== undefined)
+      const abortSignal = signal ?? new AbortController().signal
+
+      if (!nativeReady) {
+        // No kernel subagent service on this layer: fall back to the historical
+        // independent session so the button still does something useful, and say so
+        // in the result instead of pretending the tree got a child. An independent
+        // session must get the INDEPENDENT brief — a subagent brief would tell it its
+        // answers return automatically, which is false for a root session.
+        const presets = typeof ctx.get === 'function' ? ctx.get('agentPresets') : undefined
+        const setup = preset === undefined || presets === undefined || typeof presets.mount !== 'function'
+          ? undefined
+          : async (agentCtx) => {
+            await presets.mount(agentCtx, preset)
+          }
+        await ctx.agents.create({
+          sessionId,
+          meta: { cwd: roomRoot, ...preset === undefined ? {} : { agentPreset: preset } },
+          ...route === undefined ? {} : { agentOptions: route },
+          ...setup === undefined ? {} : { setup },
+        })
+        const fallbackAgent = ctx.agents.get(sessionId)
+        if (fallbackAgent === undefined) throw new Error(`agent-org: spawned session ${sessionId} did not come live`)
+        if (route !== undefined) {
+          try {
+            if (typeof fallbackAgent.model?.select === 'function') fallbackAgent.model.select(route)
+          } catch (error) {
+            ctx.logger?.warn?.(`agent-org: could not record the model selection of ${sessionId}: ${messageOf(error)}`)
+          }
+        }
+        renameLive(sessionId, wantedLabel)
+        if (owner !== undefined) {
+          owner.record.members.push({
+            id: name,
+            sessionId,
+            name: wantedLabel,
+            dir: name,
+            forked: true,
+            report: wantReport,
+            ...route === undefined ? {} : { route: `${route.provider}/${route.model}` },
+          })
+          await saveRegistry()
+        }
+        const fallbackPreamble = independentPreamble({
+          roomId: owner?.roomId,
+          memberId: name,
+          leaderId: owner?.record.leader,
+          dir,
+          report: wantReport,
+        })
+        const fallbackText = body === ''
+          ? `${fallbackPreamble}\n\n现在还没有任务。等待用户在这个会话里把任务交给你；不要调用工具。`
+          : `${fallbackPreamble}\n\n${body}`
+        fallbackAgent.followup(createUserMessage({
+          content: [{ type: 'text', text: fallbackText }],
+          source: { kind: 'user' },
+        }))
+        return {
+          sessionId,
+          childId: sessionId,
+          name,
+          label: wantedLabel,
+          roomId: owner?.roomId,
+          model: route === undefined ? undefined : `${route.provider}/${route.model}`,
+          report: wantReport,
+          dir,
+          native: false,
+          parent: parentId,
+        }
+      }
+
+      // THE CHILD IS A KERNEL SUBAGENT OF THE CLICKED SESSION. This is the whole point
+      // of the button: the new agent hangs UNDER the conversation it was created from
+      // in every tree the user looks at (team panel, 编队 page, subagent catalog), and
+      // its turns settle back on that parent automatically. `activateNativeMember`
+      // uses the same call for room members.
+      const preamble = spawnedChildPreamble({
+        roomId: owner?.roomId,
+        memberId: name,
+        sessionId,
+        dir,
+        parentId,
+        leaderId: owner?.record.leader,
+        report: wantReport,
       })
-      let roomId
+      // A child with no task still needs its brief: the contract above is what makes
+      // it behave as a subordinate instead of a second leader, and the user may well
+      // type the first task straight into the child's conversation later.
+      const promptText = body === ''
+        ? `${preamble}\n\n现在还没有任务。等待上级或用户把任务交给你；不要调用工具，先回复一句话表示待命。`
+        : `${preamble}\n\n${body}`
+      const providerName = ['spawn', 'fork'].find((candidate) => subagents.getProvider(candidate) !== undefined)
+      if (preset !== undefined) pendingPresets.set(sessionId, { preset, state: 'pending' })
+      try {
+        await subagents.startActivation({
+          provider: providerName,
+          label: wantedLabel,
+          name,
+          childId: sessionId,
+          cwd: dir,
+          prompt: [{ type: 'text', text: promptText }],
+          parent: parentAgent,
+          signal: abortSignal,
+          delivery: 'parent',
+          ...preset === undefined ? {} : { agentPreset: preset },
+          ...route === undefined ? {} : { agentOptions: route },
+        })
+      } catch (error) {
+        pendingPresets.delete(sessionId)
+        throw new Error(`agent-org: could not start the new agent under ${parentId}: ${messageOf(error)}`)
+      }
+      // Policy must be in force before the child's first tool call; the runtime may
+      // already be running the opening brief, so this is best-effort.
+      const child = await waitForAgent(sessionId, 3000)
+      if (child !== undefined && route !== undefined) {
+        try {
+          if (typeof child.model?.select === 'function') child.model.select(route)
+        } catch (error) {
+          ctx.logger?.warn?.(`agent-org: could not record the model selection of ${sessionId}: ${messageOf(error)}`)
+        }
+      }
+      pendingPresets.delete(sessionId)
+      // The kernel subagent path gives the child its own folder the same way
+      // `activateNativeMember` does: as the TOOL working directory, not the header cwd.
+      const workingDirectory = typeof ctx.get === 'function' ? ctx.get('workingDirectory') : undefined
+      if (child !== undefined) {
+        try {
+          if (workingDirectory !== undefined && typeof workingDirectory.set === 'function') {
+            await workingDirectory.set(child, dir)
+          }
+        } catch (error) {
+          ctx.logger?.warn?.(`agent-org: could not set the working directory of ${sessionId}: ${messageOf(error)}`)
+        }
+      }
       if (owner !== undefined) {
-        owner.record.members.push({ id: name, sessionId: childId, ...route === undefined ? {} : { route: `${route.provider}/${route.model}` } })
-        roomId = owner.roomId
+        // Record the membership BEFORE the first turn settles: a report from that turn
+        // must already resolve its dispatcher through the registry.
+        owner.record.members.push({
+          id: name,
+          sessionId,
+          name: wantedLabel,
+          dir: name,
+          ...route === undefined ? {} : { route: `${route.provider}/${route.model}` },
+        })
         await saveRegistry()
       }
-      return { childId, name, label: wantedLabel, roomId }
+      return {
+        sessionId,
+        childId: sessionId,
+        name,
+        label: wantedLabel,
+        roomId: owner?.roomId,
+        model: route === undefined ? undefined : `${route.provider}/${route.model}`,
+        report: wantReport,
+        dir,
+        native: true,
+        parent: parentId,
+      }
     },
 
     async dispatch({ target, text, signal }) {
@@ -3647,16 +4277,60 @@ function apply(ctx, config) {
           }
         }
       }
-      const agent = ctx.agents.get(targetId)
-      if (agent === undefined) {
-        throw new Error(`agent-org: ${targetId} is not live and no live room member can wake it; open the room leader first`)
+      // Not a member of any live subagent tree: deliver to the ordinary ROOT session,
+      // resuming it when cold. This is the path for sessions-mode members and for a
+      // promoted leader (a fork is a root session and reports to nobody).
+      try {
+        await deliverToRoot(targetId, payload)
+      } catch (error) {
+        throw new Error(`agent-org: could not deliver to ${targetId}: ${messageOf(error)}. `
+          + 'A native subagent can only be woken while its tree root is live; open the room leader first.')
       }
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: payload }], source: { kind: 'user' } }))
       if (roleNote !== '' && owner !== undefined) {
         delete owner.record.roleNote
         await saveRegistry()
       }
-      return { target: targetId, via: 'followup' }
+      return { target: targetId, via: 'root session (resume + followup)' }
+    },
+
+    /**
+     * Cut one member off the team.
+     *
+     * "Stop" only ends the current turn, so a stopped agent still wakes on the next
+     * message. Dismissal is the user's real removal: the session is interrupted,
+     * hidden from the sidebar folder, and deleted from the room registry, so nothing
+     * in the room addresses it again. The log is kept on disk (archived, not deleted).
+     */
+    async dismiss({ room, target, member }) {
+      await registryReady
+      const wanted = typeof target === 'string' && target.trim() !== ''
+        ? target.trim()
+        : (typeof member === 'string' ? member.trim() : '')
+      if (wanted === '') throw new Error('agent-org: dismiss needs a member id or its session id')
+      const explicit = typeof room === 'string' && room.trim() !== '' ? await liveRoomFor(room) : undefined
+      const candidates = explicit === undefined
+        ? [...liveRooms.entries()].filter(([, record]) => record.members.some((entry) => entry.sessionId === wanted
+          || entry.id.toLowerCase() === wanted.toLowerCase()))
+        : [[explicit.roomId, explicit.record]]
+      if (candidates.length === 0) throw new Error(`agent-org: no live room has a member "${wanted}"`)
+      if (candidates.length > 1) throw new Error(`agent-org: "${wanted}" exists in ${String(candidates.length)} rooms; pass \`room\``)
+      const [roomId, record] = candidates[0]
+      const row = record.members.find((entry) => entry.sessionId === wanted || entry.id.toLowerCase() === wanted.toLowerCase())
+      if (row === undefined) throw new Error(`agent-org: room "${roomId}" has no member "${wanted}"`)
+      if (record.leader === row.sessionId) {
+        throw new Error(`agent-org: "${row.id}" is the leader of room "${roomId}"; promote another member first, then dismiss it`)
+      }
+      const subagents = subagentService()
+      try {
+        if (subagents !== undefined && typeof subagents.interrupt === 'function') subagents.interrupt(row.sessionId, { kind: 'user' })
+      } catch {
+        // An absent target is an accepted no-op.
+      }
+      const hidden = await hideSession(row.sessionId)
+      record.members = record.members.filter((entry) => entry !== row)
+      if (record.previousLeader === row.sessionId) delete record.previousLeader
+      await saveRegistry()
+      return { room: roomId, dismissed: row.id, sessionId: row.sessionId, hidden }
     },
 
     async interrupt({ target }) {
@@ -3682,14 +4356,25 @@ function apply(ctx, config) {
     additionalProperties: false,
     required: ['action'],
     properties: {
-      action: { type: 'string', enum: ['promote', 'spawn', 'dispatch', 'interrupt'] },
-      room: { type: 'string', description: 'Room id, for promote.' },
-      member: { type: 'string', description: 'Member id (or its session id), for promote.' },
-      parent: { type: 'string', description: 'Live parent session id the new agent starts under, for spawn.' },
+      action: { type: 'string', enum: ['promote', 'dismiss', 'spawn', 'dispatch', 'interrupt'] },
+      room: { type: 'string', description: 'Room id, for promote/dismiss.' },
+      member: { type: 'string', description: 'Member id (or its session id), for promote/dismiss.' },
+      keepOld: {
+        type: 'boolean',
+        description: 'For promote: keep the old leader as an ordinary member (default true) or archive it so it '
+          + 'receives nothing (false).',
+      },
+      parent: { type: 'string', description: 'Live parent session id the new agent starts under, for spawn. The new agent becomes a kernel subagent of this session.' },
       label: { type: 'string', description: 'Display label of the new agent, for spawn.' },
       task: { type: 'string', description: 'Initial task (spawn) or the task text (dispatch).' },
-      target: { type: 'string', description: 'Target session id, for dispatch/interrupt.' },
+      target: { type: 'string', description: 'Target session id, for dispatch/dismiss/interrupt.' },
       model: { type: 'string', description: 'Optional "provider/model" route for spawn.' },
+      report: {
+        type: 'boolean',
+        description: 'For spawn: whether the new agent should ALSO call the report tool on each finished task. As a '
+          + 'kernel subagent its final answer already returns to its parent automatically, so this is only for an extra '
+          + 'explicit handover and defaults to false.',
+      },
     },
   }
 
@@ -3705,10 +4390,15 @@ function apply(ctx, config) {
 
   ctx.tools.register({
     name: 'team_admin',
-    description: 'User-level team control. promote: replace a room leader with one of its first-level members (the '
-      + 'promoted agent becomes the host and the user talks to it). spawn: start one more agent under a live parent, '
-      + 'inside the same room. dispatch: send a task straight to a member session without waking the leader. '
-      + 'interrupt: stop one agent\'s current turn. The GUI panel calls the same operations.',
+    description: 'User-level team control. promote: replace a room leader with one of its first-level members. The '
+      + 'promoted agent becomes the room leader (it receives the user\'s messages) and the old leader is demoted to an '
+      + 'ordinary member, or archived when keepOld=false. In a native room every member is detached from the old '
+      + 'leader\'s subagent tree first, so the old leader stops receiving the new leader\'s answers. dismiss: remove a '
+      + 'member from the room and archive its session (stop only ends the current turn). spawn: create a new agent '
+      + 'UNDER the given parent session as a kernel subagent of it (so it hangs under that conversation in every tree, '
+      + 'and its turns settle back on that parent), and add it to the parent\'s room. dispatch: send a task straight to a '
+      + 'member session without waking the leader. interrupt: stop one '
+      + 'agent\'s current turn. The GUI panel calls the same operations.',
     parameters: TEAM_ADMIN_PARAMETERS,
     output: {
       schema: TEAM_ADMIN_OUTPUT,
@@ -3719,15 +4409,32 @@ function apply(ctx, config) {
       const signal = exec?.signal
       const action = String(args.action ?? '')
       if (action === 'promote') {
-        const result = await teamControl.promote({ room: args.room, member: args.member })
+        const result = await teamControl.promote({ room: args.room, member: args.member, keepOld: args.keepOld })
         return { message: result.already === true
           ? `组组长已经是 ${result.leader}（host=${result.host}），无需再换。`
-          : `已把 ${result.leader} 换成房间 ${result.room} 的组长（host=${result.host}，旧组长 ${result.previousLeader ?? '(未知)'}；通知：${result.notified}）。` }
+          : `已把 ${result.leader} 换成房间 ${result.room} 的组长（旧组长 ${result.previousLeader ?? '(未知)'}`
+            + `${result.keptOldLeader === true ? ' 已降为普通组员' : ' 已移出/归档'}`
+            + `${result.converted === true ? '；原成员已从旧组长的子代理树脱离为独立会话' : ''}；通知：${result.notified}）。` }
+      }
+      if (action === 'dismiss') {
+        const result = await teamControl.dismiss({ room: args.room, target: args.target, member: args.member })
+        return { message: `已把 ${result.dismissed} 移出房间 ${result.room}（会话 ${result.sessionId}，${result.hidden === 'archived' ? '已从侧栏归档' : '未归档'}）；它之后不会再收到房间的任何消息。` }
       }
       if (action === 'spawn') {
-        const result = await teamControl.spawn({ parent: args.parent, label: args.label, task: args.task, model: args.model, signal })
-        return { message: `已在 ${args.parent} 下新开代理 ${result.label}（id=${result.name}，session=${result.childId}）`
-          + `${result.roomId === undefined ? '' : `，已加入房间 ${result.roomId}`}。` }
+        const result = await teamControl.spawn({
+          parent: args.parent,
+          label: args.label,
+          task: args.task,
+          model: args.model,
+          report: args.report,
+          signal,
+        })
+        return { message: result.native === true
+          ? `已在 ${result.parent} 之下新建子代理「${result.label}」（session=${result.sessionId}，`
+            + `模型=${result.model ?? '默认'}${result.roomId === undefined ? '' : `，房间 ${result.roomId}`}）。`
+            + '它挂在创建者会话的子代理树里，每轮回答自动回到创建者；不要再为已完成的交付调用 report。'
+          : `本层没有内核子代理服务，已退化为独立会话「${result.label}」（session=${result.sessionId}，`
+            + `模型=${result.model ?? '默认'}）。它不在创建者的子代理树里，需要像新对话一样打开它派任务。` }
       }
       if (action === 'dispatch') {
         const result = await teamControl.dispatch({ target: args.target, text: args.task, signal })
